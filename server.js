@@ -19,6 +19,21 @@ const API_PREFIX = '/goldenkey';
 // 业务路由统一注册在这个 router 上，最后整体挂到 API_PREFIX
 const api = express.Router();
 
+// Express 4 不会捕获 async 路由里 rejected promise：一旦 SQL 报错，请求会一直挂着直到客户端超时
+// （小程序表现为「接口超时」且服务端日志没有 5xx）。统一包装路由处理器，把异常交给错误中间件。
+for (const method of ['get', 'post', 'put', 'patch', 'delete']) {
+  const register = api[method].bind(api);
+  api[method] = (path, ...handlers) => register(path, ...handlers.map((handler) => (req, res, next) => {
+    try {
+      const result = handler(req, res, next);
+      if (result && typeof result.then === 'function') result.catch(next);
+      return result;
+    } catch (err) {
+      return next(err);
+    }
+  }));
+}
+
 /** 去掉 /goldenkey 前缀后的业务路径（/api/...），日志按它判断 */
 const barePath = (p) =>
   p === API_PREFIX ? '/' : p.startsWith(API_PREFIX + '/') ? p.slice(API_PREFIX.length) : p;
@@ -366,7 +381,7 @@ async function courseDetail(courseId, user) {
     `SELECT m.id, m.name, m.phone, e.id AS enrollment_id,
             COALESCE(sh.total_hours, c.hours, 0) AS total_hours,
             COALESCE(sh.used_hours, 0) AS used_hours,
-            ROUND(GREATER(COALESCE(sh.total_hours, c.hours, 0)-COALESCE(sh.used_hours, 0), 0), 2) AS remaining_hours,
+            ROUND(GREATEST(COALESCE(sh.total_hours, c.hours, 0)-COALESCE(sh.used_hours, 0), 0), 2) AS remaining_hours,
             (SELECT COUNT(*) FROM bookings b WHERE b.member_id=m.id AND b.course_id=e.course_id AND b.status!=3) AS bookings
      FROM enrollments e
      JOIN members m ON m.id=e.member_id
@@ -1725,7 +1740,7 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
             COALESCE(os.open_slots,0) AS open_slots,
             e.status AS enroll_status, e.id AS enrollment_id, e.review_note,
             sh.total_hours, sh.used_hours,
-            ROUND(GREATER(COALESCE(sh.total_hours,0)-COALESCE(sh.used_hours,0),0),2) AS remaining_hours
+            ROUND(GREATEST(COALESCE(sh.total_hours,0)-COALESCE(sh.used_hours,0),0),2) AS remaining_hours
      FROM courses c LEFT JOIN teachers t ON t.id=c.teacher_id
      LEFT JOIN (
        SELECT course_id, COUNT(*) AS open_slots
@@ -1830,6 +1845,13 @@ mountSemesters(api, { authenticate, requireRole });
 api.use((req, res) => {
   console.log(`[api 404] ${req.method} ${req.originalUrl}`);
   res.status(404).json({ error: `接口不存在：${req.method} ${req.path}` });
+});
+
+// 路由异常统一收口：SQL/逻辑错误立刻返回 500，不再让请求无声挂起
+api.use((err, req, res, next) => {
+  console.error(`[api error] ${req.method} ${req.originalUrl}`, err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: '服务器内部错误' });
 });
 
 // 只有一个前缀：/goldenkey/api/*（网页端、小程序都走这里，不再保留 /api 别名）
