@@ -360,15 +360,20 @@ async function courseDetail(courseId, user) {
   );
   if (!course) return null;
   if (user.role === 'teacher' && course.teacher_id !== user.teacherId) return { forbidden: true };
+  // 在读学员以「报名通过」为准（报名通过后即初始化课时台账），带出总/已上/剩余课时供教师查看与修正；
+  // 预约次数单独统计，课时不再用 class_records 的实时求和，而是以台账 used_hours 为准（打卡时累加）。
   const students = await q(
-    `SELECT m.id, m.name, m.phone,
-            COUNT(DISTINCT b.id) AS bookings,
-            COALESCE(SUM(TIME_TO_SEC(TIMEDIFF(r.end_time,r.start_time))/3600),0) AS completed_hours
-     FROM bookings b JOIN members m ON b.member_id=m.id
-     LEFT JOIN class_records r ON r.member_id=m.id AND r.course_id=b.course_id AND r.status=1
-     WHERE b.course_id=? AND b.status!=3
-     GROUP BY m.id, m.name, m.phone
-     ORDER BY completed_hours DESC`,
+    `SELECT m.id, m.name, m.phone, e.id AS enrollment_id,
+            COALESCE(sh.total_hours, c.hours, 0) AS total_hours,
+            COALESCE(sh.used_hours, 0) AS used_hours,
+            ROUND(GREATER(COALESCE(sh.total_hours, c.hours, 0)-COALESCE(sh.used_hours, 0), 0), 2) AS remaining_hours,
+            (SELECT COUNT(*) FROM bookings b WHERE b.member_id=m.id AND b.course_id=e.course_id AND b.status!=3) AS bookings
+     FROM enrollments e
+     JOIN members m ON m.id=e.member_id
+     JOIN courses c ON c.id=e.course_id
+     LEFT JOIN student_course_hours sh ON sh.member_id=m.id AND sh.course_id=e.course_id
+     WHERE e.course_id=? AND e.status=1
+     ORDER BY m.name, m.phone`,
     [courseId]
   );
   const dist = await q(
@@ -1713,13 +1718,21 @@ api.put('/api/admin/enrollments/:id/review', authenticate, async (req, res) => {
 
 // ---------- 小程序学员：课程列表（带我的报名状态） ----------
 api.get('/api/app/courses', authenticate, requireRole('student'), async (req, res) => {
+  // 可约时段改成一次性预聚合再 LEFT JOIN：原相关子查询会对每门课扫一遍 availability，
+  // 课程/时段变多后单条 SQL 耗时陡增，叠加小程序 8s 超时就表现为「接口超时」。
   const rows = await q(
     `SELECT c.*, t.name AS teacher_name,
-            (SELECT COUNT(*) FROM availability a WHERE a.course_id=c.id AND a.status=1 AND a.slot_date>=CURDATE()) AS open_slots,
+            COALESCE(os.open_slots,0) AS open_slots,
             e.status AS enroll_status, e.id AS enrollment_id, e.review_note,
             sh.total_hours, sh.used_hours,
             ROUND(GREATER(COALESCE(sh.total_hours,0)-COALESCE(sh.used_hours,0),0),2) AS remaining_hours
      FROM courses c LEFT JOIN teachers t ON t.id=c.teacher_id
+     LEFT JOIN (
+       SELECT course_id, COUNT(*) AS open_slots
+       FROM availability
+       WHERE status=1 AND slot_date>=CURDATE() AND course_id IS NOT NULL
+       GROUP BY course_id
+     ) os ON os.course_id=c.id
      LEFT JOIN enrollments e ON e.course_id=c.id AND e.member_id=?
      LEFT JOIN student_course_hours sh ON sh.course_id=c.id AND sh.member_id=?
      WHERE c.status=1 ORDER BY c.sort,c.id`,

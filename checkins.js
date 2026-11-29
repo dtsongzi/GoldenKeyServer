@@ -57,12 +57,17 @@ async function listLessonsWithCheckin(req, { from, to, teacherId }) {
   const [rows] = await pool.query(sql, p);
   const sm = await studentsOf(rows.map((r) => r.id));
   const today = todayStr();
-  return rows.map((r) => ({
-    ...r,
-    checked: !!r.checkin_id,
-    canCheckin: r.slot_date === today && r.lesson_status === 'normal' && !r.checkin_id,
-    students: sm[r.id] || [],
-  }));
+  return rows.map((r) => {
+    const students = sm[r.id] || [];
+    return {
+      ...r,
+      checked: !!r.checkin_id,
+      // 只有带了学生信息的课次才能打卡：无学员则课时无从归属，打卡无意义
+      hasStudents: students.length > 0,
+      canCheckin: r.slot_date === today && r.lesson_status === 'normal' && !r.checkin_id && students.length > 0,
+      students,
+    };
+  });
 }
 
 export function mountCheckins(api, { authenticate, requireRole }) {
@@ -91,6 +96,9 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     }
     if (l.slot_date !== todayStr()) return res.status(400).json({ error: '只能对当天的课程打卡' });
     if (l.lesson_status !== 'normal') return res.status(400).json({ error: '请假 / 停课的课程不能打卡' });
+    // 只有带学生信息的课次才能打卡：课时要按节归集到学员台账，没有学员则不允许打卡
+    const [stu] = await pool.query('SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]);
+    if (!stu.length) return res.status(400).json({ error: '该节课没有学生信息，请先为学生排课后再打卡' });
 
     // 幂等：UNIQUE(lesson_id)，重复提交直接返回已打卡
     const note = String(b.note || '').trim().slice(0, 255);

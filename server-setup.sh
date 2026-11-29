@@ -390,6 +390,7 @@ CREATE TABLE IF NOT EXISTS availability (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY uniq_slot (teacher_id, slot_date, start_time),
   KEY idx_avail_course (course_id),
+  KEY idx_avail_course_open (course_id, status, slot_date),
   KEY idx_room_time (classroom_id, slot_date, start_time),
   FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL
 );
