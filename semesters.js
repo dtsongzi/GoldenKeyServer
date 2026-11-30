@@ -1,5 +1,5 @@
 // ================= 学期 + 学生课程课时 =================
-// 学期：每年上下两学期，管理员创建并指定日期范围；同一时刻仅一个「当前学期」。
+// 学期：管理员录入完整学期名称（如 2026-2027学年上学期）并指定日期范围；同一时刻仅一个「当前学期」。
 // 课时：课程属性 hours（与学期无关）；每名学生每门课一条台账（总课时 / 已上课时，单位小时）。
 //       报名审核通过时初始化台账；教师打卡时按该节课时长累加已上课时；管理员/教师可手动修正。
 import pool from './db.js';
@@ -122,8 +122,9 @@ export function mountSemesters(api, { authenticate, requireRole }) {
 
   api.post('/api/admin/semesters', ...adminOnly, async (req, res) => {
     const b = req.body || {};
+    // 学期名称由管理员完整录入，不再拆成「学期名 + 上/下学期」两个字段。
+    // 库里的 term 列保留默认值仅为兼容旧数据，新数据不再写入/依赖它（不做迁移）。
     const name = String(b.name || '').trim();
-    const term = Number(b.term) === 2 ? 2 : 1;
     if (!name) return res.status(400).json({ error: '请填写学期名称' });
     if (!dateOk(b.start_date) || !dateOk(b.end_date)) return res.status(400).json({ error: '请选择有效的起止日期' });
     if (b.start_date > b.end_date) return res.status(400).json({ error: '结束日期不能早于开始日期' });
@@ -132,9 +133,9 @@ export function mountSemesters(api, { authenticate, requireRole }) {
       await conn.beginTransaction();
       if (b.is_current) await conn.query('UPDATE semesters SET is_current=0');
       const [r] = await conn.query(
-        `INSERT INTO semesters (name,term,start_date,end_date,status,is_current,remark)
-         VALUES (?,?,?,?,?,?,?)`,
-        [name, term, b.start_date, b.end_date, b.status === 0 ? 0 : 1, b.is_current ? 1 : 0, String(b.remark || '').trim() || null]
+        `INSERT INTO semesters (name,start_date,end_date,status,is_current,remark)
+         VALUES (?,?,?,?,?,?)`,
+        [name, b.start_date, b.end_date, b.status === 0 ? 0 : 1, b.is_current ? 1 : 0, String(b.remark || '').trim() || null]
       );
       await conn.commit();
       res.json({ ok: true, id: r.insertId });
@@ -144,6 +145,8 @@ export function mountSemesters(api, { authenticate, requireRole }) {
   api.put('/api/admin/semesters/:id', ...adminOnly, async (req, res) => {
     const b = req.body || {};
     const id = Number(req.params.id);
+    const name = String(b.name || '').trim();
+    if (!name) return res.status(400).json({ error: '请填写学期名称' });
     if (!dateOk(b.start_date) || !dateOk(b.end_date)) return res.status(400).json({ error: '请选择有效的起止日期' });
     if (b.start_date > b.end_date) return res.status(400).json({ error: '结束日期不能早于开始日期' });
     const conn = await pool.getConnection();
@@ -151,8 +154,8 @@ export function mountSemesters(api, { authenticate, requireRole }) {
       await conn.beginTransaction();
       if (b.is_current) await conn.query('UPDATE semesters SET is_current=0');
       await conn.query(
-        `UPDATE semesters SET name=?,term=?,start_date=?,end_date=?,status=?,is_current=?,remark=? WHERE id=?`,
-        [String(b.name || '').trim(), Number(b.term) === 2 ? 2 : 1, b.start_date, b.end_date,
+        `UPDATE semesters SET name=?,start_date=?,end_date=?,status=?,is_current=?,remark=? WHERE id=?`,
+        [name, b.start_date, b.end_date,
          b.status === 0 ? 0 : 1, b.is_current ? 1 : 0, String(b.remark || '').trim() || null, id]
       );
       await conn.commit();

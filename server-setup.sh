@@ -493,11 +493,11 @@ CREATE TABLE IF NOT EXISTS lesson_checkins (
   KEY idx_teacher_date (teacher_id, slot_date)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='教师课程打卡记录';
 
--- 学期（每年上下两学期，日期范围由管理员指定）
+-- 学期（管理员录入完整名称，日期范围由管理员指定）
 CREATE TABLE IF NOT EXISTS semesters (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
-  name VARCHAR(80) NOT NULL COMMENT '学期名称，如 2026-2027学年上学期',
-  term TINYINT NOT NULL DEFAULT 1 COMMENT '1上学期 2下学期',
+  name VARCHAR(80) NOT NULL COMMENT '学期完整名称，如 2026-2027学年上学期',
+  term TINYINT NOT NULL DEFAULT 1 COMMENT '历史字段，保留默认值兼容旧数据；新建学期不再使用',
   start_date DATE NOT NULL COMMENT '学期开始日期',
   end_date DATE NOT NULL COMMENT '学期结束日期',
   status TINYINT NOT NULL DEFAULT 1 COMMENT '1启用 0停用',
