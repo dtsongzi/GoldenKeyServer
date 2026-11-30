@@ -1459,12 +1459,34 @@ api.get('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'),
   })));
 });
 
+// 删除一批 availability 时，同步取消其上的有效预约并通知学员。
+// 覆盖已预约时段与手动删除走同一规则：先取消预约、再删时段，学员会收到调整通知。
+async function cancelBookingsForSlots(conn, tid, ids) {
+  if (!Array.isArray(ids) || !ids.length) return 0;
+  const [rows] = await conn.query(
+    `SELECT b.id, b.member_id, b.slot_date, b.start_time
+     FROM bookings b
+     JOIN availability a ON a.teacher_id=b.teacher_id AND a.slot_date=b.slot_date AND a.start_time=b.start_time
+     WHERE a.id IN (?) AND a.teacher_id=? AND b.status IN (1,2)`,
+    [ids, tid]
+  );
+  for (const b of rows) {
+    await conn.query('UPDATE bookings SET status=3 WHERE id=?', [b.id]);
+    await conn.query(
+      `INSERT INTO messages (member_id,type,title,content,related_id)
+       VALUES (?, 'booking_cancel', '课程安排已调整', ?, ?)`,
+      [b.member_id, `教师调整了 ${b.slot_date} ${hhmm(b.start_time)} 的课程安排，原预约已取消，请重新选择时间。`, b.id]
+    );
+  }
+  return rows.length;
+}
+
 // 批量开放可约时段：课程必须在自己（或管理员指定教师）名下且已上架。
 // 支持两种入参：
 //   slots: [{ start:'14:00', end:'17:00' }]  —— 显式起止（小程序拖拽框选，时段 = 所选区间本身）
 //   starts: ['14:00', ...]                    —— 兼容旧调用，结束时间按课程时长推导
-// 重叠处理与网页端一致：与「本人已有空闲时段」重叠时直接替换（删旧插新）；
-// 与已预约时段重叠时跳过，绝不覆盖学生已约的课。
+// 重叠处理与网页端一致：与「本人已有时段」重叠时直接替换（删旧插新），
+// 已预约时段也一样可被覆盖：保存时取消原预约并通知学员。
 api.post('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'), async (req, res) => {
   const { courseId, date, starts, classroomId } = req.body || {};
   const rawSlots = req.body && req.body.slots;
@@ -1494,17 +1516,10 @@ api.post('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin')
     });
   }
 
-  const occ = await occupiedRanges(tid, date, date);
-  const booked = occ[date] || [];
   const existing = await q(
     'SELECT id,start_time,end_time FROM availability WHERE teacher_id=? AND slot_date=?',
     [tid, date]
   );
-  // 已被学生预约的 availability 不可删除（与 bookings 区间有交集即视为已占用）
-  const isBooked = (a) => {
-    const as = minOf(a.start_time), ae = minOf(a.end_time);
-    return booked.some(([bs, be]) => overlaps(as, ae, bs, be));
-  };
 
   let created = 0, skipped = 0, replaced = 0;
   const fresh = [];
@@ -1513,17 +1528,16 @@ api.post('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin')
     await conn.beginTransaction();
     for (const [st, en] of wanted) {
       if (en <= st || en - st < 30 || st < 6 * 60 || en > 24 * 60) { skipped++; continue; }
-      // 与已预约时段重叠 → 跳过，不覆盖学生的课
-      if (booked.some(([bs, be]) => overlaps(st, en, bs, be))) { skipped++; continue; }
       // 与本次已插入的区间重叠 → 跳过，避免自相重叠
       if (fresh.some(([bs, be]) => overlaps(st, en, bs, be))) { skipped++; continue; }
 
-      // 同教师、同一天、与新区间重叠且未被预约的旧时段 → 直接替换
-      const del = existing.filter((a) => {
-        if (isBooked(a)) return false;
-        return overlaps(st, en, minOf(a.start_time), minOf(a.end_time));
-      }).map((a) => a.id);
+      // 同教师、同一天、与新区间重叠的旧时段（含已预约）→ 直接替换；
+      // 已预约的会先取消该学员预约并通知。
+      const del = existing.filter((a) =>
+        overlaps(st, en, minOf(a.start_time), minOf(a.end_time))
+      ).map((a) => a.id);
       if (del.length) {
+        await cancelBookingsForSlots(conn, tid, del);
         await conn.query('DELETE FROM availability WHERE id IN (?)', [del]);
         for (let i = existing.length - 1; i >= 0; i--) {
           if (del.indexOf(existing[i].id) >= 0) existing.splice(i, 1);
@@ -1668,15 +1682,10 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
       }
     }
 
-    // 2) 一次取出涉及日期的预约占用与已有时段，避免每条草稿各查一次
+    // 2) 一次取出涉及日期的已有时段，避免每条草稿各查一次
     const dates = [...new Set(items.map((i) => String(i.date)))];
-    const bookedMap = {}, existingMap = {};
+    const existingMap = {};
     if (dates.length) {
-      const [bk] = await conn.query(
-        'SELECT slot_date,start_time,end_time FROM bookings WHERE teacher_id=? AND status IN (1,2) AND slot_date IN (?)',
-        [tid, dates]
-      );
-      for (const r of bk) (bookedMap[r.slot_date] ||= []).push([minOf(r.start_time), minOf(r.end_time)]);
       const [ex] = await conn.query(
         'SELECT id,slot_date,start_time,end_time FROM availability WHERE teacher_id=? AND slot_date IN (?)',
         [tid, dates]
@@ -1687,7 +1696,6 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
     // 3) 新增时段 + 指定学生
     for (const it of items) {
       const date = String(it.date);
-      const booked = bookedMap[date] || [];
       const existing = existingMap[date] || [];
       const courseId = Number(it.courseId);
       const fresh = [];
@@ -1698,15 +1706,16 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
           skipped++;
           continue;
         }
-        if (booked.some(([bs, be]) => overlaps(st, en, bs, be)) || fresh.some(([bs, be]) => overlaps(st, en, bs, be))) {
+        // 与本次已插入的区间重叠才跳过；与库里旧时段（含已预约）重叠则覆盖
+        if (fresh.some(([bs, be]) => overlaps(st, en, bs, be))) {
           skipped++;
           continue;
         }
         const del = existing.filter((a) =>
-          overlaps(st, en, minOf(a.start_time), minOf(a.end_time)) &&
-          !booked.some(([bs, be]) => overlaps(minOf(a.start_time), minOf(a.end_time), bs, be))
+          overlaps(st, en, minOf(a.start_time), minOf(a.end_time))
         ).map((a) => a.id);
         if (del.length) {
+          await cancelBookingsForSlots(conn, tid, del);
           await conn.query('DELETE FROM availability WHERE id IN (?)', [del]);
           for (let i = existing.length - 1; i >= 0; i--) if (del.indexOf(existing[i].id) >= 0) existing.splice(i, 1);
           replaced += del.length;
@@ -1721,7 +1730,7 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
         fresh.push([st, en]);
         created++;
       }
-      // 学生指定：即使时段因已预约被跳过，也按「换人」处理，与逐条保存行为一致
+      // 学生指定：若覆盖前已有预约（未落在 removes/del 里）则按「换人」处理，与逐条保存行为一致
       if (it.studentId) {
         for (const [st, en] of rawSlots.map((r) => [minOf(r && r.start), minOf(r && r.end)])) {
           if (!Number.isFinite(st) || !Number.isFinite(en)) continue;
