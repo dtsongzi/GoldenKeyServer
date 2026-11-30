@@ -252,6 +252,44 @@ export function mountLessons(app, { q, authenticate }) {
     } finally { conn.release(); }
   });
 
+  // 一键重置：删除某学期（或任意日期范围）内的全部课程，教师只能重置本人课表。
+  // 重置完成后客户端直接退出编辑态并清空草稿，结果即时生效无需再点保存。
+  app.post(`${base}/reset`, authenticate, async (req, res) => {
+    const b = req.body || {};
+    let from = b.from, to = b.to;
+    if (b.semesterId) {
+      const [sem] = await pool.query('SELECT start_date,end_date FROM semesters WHERE id=?', [b.semesterId])
+        .then(([r]) => r);
+      if (!sem) return res.status(404).json({ error: '学期不存在' });
+      from = sem.start_date; to = sem.end_date;
+    }
+    if (!dateOk(from) || !dateOk(to)) return res.status(400).json({ error: '请选择重置范围或学期' });
+    if (String(from) > String(to)) return res.status(400).json({ error: '开始日期不能晚于结束日期' });
+
+    const teacherId = req.user.role === 'admin' ? numOrNull(b.teacherId) : req.user.teacherId;
+    const p = [from, to];
+    let sql = 'SELECT id,teacher_id FROM lessons WHERE slot_date BETWEEN ? AND ?';
+    if (teacherId) { sql += ' AND teacher_id=?'; p.push(teacherId); }
+    const rows = await pool.query(sql, p).then(([r]) => r);
+    if (req.user.role !== 'admin' && rows.some((r) => !checkOwner(req, r))) {
+      return res.status(403).json({ error: '只能重置自己名下的课程' });
+    }
+    const ids = rows.map((r) => r.id);
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      if (ids.length) {
+        await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
+        await conn.query('DELETE FROM lessons WHERE id IN (?)', [ids]);
+      }
+      await conn.commit();
+      res.json({ ok: true, deleted: ids.length, ids, from, to });
+    } catch (e) {
+      await conn.rollback();
+      throw e;
+    } finally { conn.release(); }
+  });
+
   // 新建单节
   app.post(base, authenticate, async (req, res) => {
     const b = req.body || {};

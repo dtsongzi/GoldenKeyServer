@@ -1631,6 +1631,42 @@ async function assignSlotInConn(conn, tid, memberId, courseId, slotDate, st, en)
   return true;
 }
 
+// 一键重置：删除该教师某一学期（或任意日期范围）内的全部可约时段，
+// 已预约时段同样删除并取消预约、通知学员。重置本身即已保存，客户端会清空本地改动。
+api.post('/api/app/teacher/slots/reset', authenticate, requireRole('teacher', 'admin'), async (req, res) => {
+  const b = req.body || {};
+  const tid = await teacherScope(req, b.teacherId);
+  if (!tid) return res.status(400).json({ error: '未指定教师' });
+  let from = b.from, to = b.to;
+  if (b.semesterId) {
+    const [sem] = await q('SELECT start_date,end_date FROM semesters WHERE id=?', [b.semesterId]);
+    if (!sem) return res.status(404).json({ error: '学期不存在' });
+    from = sem.start_date; to = sem.end_date;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(from || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(to || ''))) {
+    return res.status(400).json({ error: '请选择重置范围或学期' });
+  }
+  if (String(from) > String(to)) return res.status(400).json({ error: '开始日期不能晚于结束日期' });
+
+  const [rows] = await q(
+    'SELECT id FROM availability WHERE teacher_id=? AND slot_date BETWEEN ? AND ?', [tid, from, to]
+  );
+  const ids = rows.map((r) => r.id);
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const canceled = await cancelBookingsForSlots(conn, tid, ids);
+    const [r] = await conn.query(
+      'DELETE FROM availability WHERE teacher_id=? AND slot_date BETWEEN ? AND ?', [tid, from, to]
+    );
+    await conn.commit();
+    res.json({ ok: true, deleted: r.affectedRows || 0, canceled, from, to });
+  } catch (e) {
+    await conn.rollback();
+    res.status(500).json({ error: e.message });
+  } finally { conn.release(); }
+});
+
 // 小程序课表「保存课表」批量入口：删除旧时段 + 新增草稿（含每天重复）+ 指定学生，全部在一个事务里。
 // 此前客户端逐条请求，重复 30 天就是 60+ 次往返；这里一次请求完成，速度提升明显。
 api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher', 'admin'), async (req, res) => {
