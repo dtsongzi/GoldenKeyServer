@@ -326,6 +326,78 @@ export function mountLessons(app, { q, authenticate }) {
     res.json({ ok: true, id });
   });
 
+  // 批量创建：按重复规则排课原本是「每节一次 HTTP + 一次事务」，每天重复最多 400 次往返。
+  // 这里一次请求校验全部、一次事务写入全部，逐条 INSERT 复用同一连接（无跨网开销，id 精确可回传）。
+  app.post(`${base}/batch`, authenticate, async (req, res) => {
+    const b = req.body || {};
+    const items = Array.isArray(b.lessons) ? b.lessons : [];
+    const removeIds = [...new Set((Array.isArray(b.removeIds) ? b.removeIds : []).map(Number).filter(Boolean))];
+    if (!items.length && !removeIds.length) return res.json({ ok: true, ids: [], created: 0, deleted: 0 });
+    if (items.length > 500) return res.status(400).json({ error: '单次批量排课最多 500 节' });
+
+    // 教师强制本人；管理员按条目里的 teacher_id（未指定取首个）
+    const prepared = [];
+    for (const it of items) {
+      const body = { ...it };
+      if (req.user.role !== 'admin') body.teacher_id = req.user.teacherId;
+      const err = validateLesson(body);
+      if (err) return res.status(400).json({ error: err });
+      prepared.push(body);
+    }
+    // 学期越界：一次取全部启用学期，在内存里逐节校验，避免逐条查库
+    const enabled = await pool.query('SELECT id,start_date,end_date FROM semesters WHERE status=1').then(([r]) => r);
+    if (!enabled.length) return res.status(400).json({ error: '尚未创建学期，请先在「学期管理」创建学期后再排课' });
+    for (const body of prepared) {
+      const given = body.semester_id ?? body.semesterId;
+      const s = given != null && given !== ''
+        ? enabled.find((x) => String(x.id) === String(given))
+        : enabled.find((x) => dateOk(body.slot_date) && body.slot_date >= x.start_date && body.slot_date <= x.end_date);
+      if (!s) return res.status(400).json({ error: '所选学期不存在或已停用' });
+      if (body.slot_date < s.start_date || body.slot_date > s.end_date) {
+        return res.status(400).json({ error: `上课日期需在该学期范围内（${s.start_date} ~ ${s.end_date}）` });
+      }
+      body.semester_id = s.id;
+      if (!body.title && body.course_id) {
+        const [c] = await q('SELECT title FROM courses WHERE id=?', [numOrNull(body.course_id)]);
+        if (c) body.title = c.title;
+      }
+    }
+
+    // 冲突预检：一次取覆盖范围内的课程，剔除本次要删除的 id，再批量比对「他人冲突」
+    const dates = prepared.map((p) => p.slot_date).filter(dateOk).sort();
+    if (dates.length) {
+      const candidates = prepared.map((p) => ({
+        slot_date: p.slot_date, start_time: normTime(p.start_time), end_time: normTime(p.end_time),
+        teacher_id: numOrNull(p.teacher_id), classroom_id: numOrNull(p.classroom_id), title: p.title || '当前课程',
+      }));
+      const existing = await existingInRange(dates[0], dates[dates.length - 1]);
+      const conflicts = detectConflicts(candidates, existing, new Set(removeIds))
+        .filter((c) => String(c.withTeacherId) !== String(candidates[c.index].teacher_id));
+      if (conflicts.length) {
+        return res.status(409).json({
+          error: '批量排课与其他教师的课程冲突：' + conflicts.slice(0, 3).map((c) => c.detail).join('；'),
+          conflicts: conflicts.slice(0, 20),
+        });
+      }
+    }
+
+    const conn = await pool.getConnection();
+    const ids = [];
+    try {
+      await conn.beginTransaction();
+      if (removeIds.length) {
+        await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [removeIds]);
+        await conn.query('DELETE FROM lessons WHERE id IN (?)', [removeIds]);
+      }
+      for (const body of prepared) ids.push(await insertLesson(conn, body));
+      await conn.commit();
+      res.json({ ok: true, ids, created: ids.length, deleted: removeIds.length });
+    } catch (e) {
+      await conn.rollback();
+      throw e;
+    } finally { conn.release(); }
+  });
+
   // 导出 Excel（UTF-8 BOM CSV，Excel 直接打开）：日期/星期/时段/教师/教室/学生/课程/状态/备注
   app.get(`${base}/export`, authenticate, async (req, res) => {
     const rows = await listLessons(req, req.query);

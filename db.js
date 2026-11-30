@@ -43,5 +43,29 @@ const pool = mysql.createPool({
   dateStrings: true,
 });
 
+// 课表热路径索引补齐：线上库无需重建/迁移，启动时按 information_schema 检查后补建。
+// 与 ensureErrorLogsTable 同样「不阻断启动」——索引仅影响速度，失败只告警。
+export async function ensureScheduleIndexes() {
+  const wanted = [
+    ['bookings', 'idx_b_teacher_slot', 'teacher_id, slot_date, start_time, status'],
+    ['bookings', 'idx_b_member_date', 'member_id, slot_date'],
+    ['availability', 'idx_avail_status_date', 'status, slot_date'],
+  ];
+  for (const [table, name, cols] of wanted) {
+    try {
+      const [rows] = await pool.query(
+        `SELECT 1 FROM information_schema.statistics
+         WHERE table_schema=DATABASE() AND table_name=? AND index_name=? LIMIT 1`,
+        [table, name]
+      );
+      if (rows.length) continue;
+      await pool.query(`CREATE INDEX ${name} ON ${table} (${cols})`);
+      console.log(`[db] 已补建索引 ${name} ON ${table}(${cols})`);
+    } catch (err) {
+      console.warn(`[db] 索引 ${name} 补建失败（不影响业务）：`, err && err.message);
+    }
+  }
+}
+
 export default pool;
 export { pool };

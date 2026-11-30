@@ -113,19 +113,27 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     const [stu] = await pool.query('SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]);
     if (!stu.length) return res.status(400).json({ error: '该节课没有学生信息，请先为学生排课后再打卡' });
 
-    // 幂等：UNIQUE(lesson_id)，重复提交直接返回已打卡
+    // 幂等：UNIQUE(lesson_id)，重复提交直接返回已打卡。
+    // 打卡记录 + 课时累加必须同一事务：否则中途失败会留下「已打卡但课时没计」，
+    // 且因幂等唯一键存在，重试只会返回 already，课时永远补不上。
     const note = String(b.note || '').trim().slice(0, 255);
+    const conn = await pool.getConnection();
     try {
-      const [r] = await pool.query(
+      await conn.beginTransaction();
+      const [r] = await conn.query(
         'INSERT INTO lesson_checkins (lesson_id, teacher_id, slot_date, note) VALUES (?,?,?,?)',
         [lessonId, l.teacher_id, l.slot_date, note || null]
       );
       // 打卡成功 = 这节课实际上了：按课时时长（结束-开始，小时）累加到每个上课学生的课程台账
-      await adjustUsedHoursByLesson(lessonId, +1);
+      await adjustUsedHoursByLesson(lessonId, +1, conn);
+      await conn.commit();
       res.json({ ok: true, id: r.insertId, already: false, type: isMakeup ? 'makeup' : 'normal' });
     } catch (e) {
+      await conn.rollback();
       if (e.code === 'ER_DUP_ENTRY') return res.json({ ok: true, already: true, type: isMakeup ? 'makeup' : 'normal' });
       throw e;
+    } finally {
+      conn.release();
     }
   });
 
@@ -140,10 +148,20 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     if (req.user.role !== 'admin' && String(rows[0][0].teacher_id) !== String(req.user.teacherId)) {
       return res.status(403).json({ error: '只能撤销本人的打卡' });
     }
-    await pool.query('DELETE FROM lesson_checkins WHERE lesson_id=?', [lessonId]);
-    // 撤销打卡：回滚刚才累加的课时
-    await adjustUsedHoursByLesson(lessonId, -1);
-    res.json({ ok: true, removed: true });
+    // 撤销打卡 + 回滚课时同一事务，避免只撤了打卡却残留课时（或反之）
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query('DELETE FROM lesson_checkins WHERE lesson_id=?', [lessonId]);
+      await adjustUsedHoursByLesson(lessonId, -1, conn);
+      await conn.commit();
+      res.json({ ok: true, removed: true });
+    } catch (e) {
+      await conn.rollback();
+      throw e;
+    } finally {
+      conn.release();
+    }
   });
 
   // 打卡统计：月份汇总 + 每日分布 + 打卡明细（天视图按 date 过滤 details）

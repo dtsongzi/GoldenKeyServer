@@ -392,6 +392,7 @@ CREATE TABLE IF NOT EXISTS availability (
   KEY idx_avail_course (course_id),
   KEY idx_avail_course_open (course_id, status, slot_date),
   KEY idx_room_time (classroom_id, slot_date, start_time),
+  KEY idx_avail_status_date (status, slot_date),
   FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL
 );
 
@@ -409,6 +410,8 @@ CREATE TABLE IF NOT EXISTS bookings (
   remark VARCHAR(255),
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   KEY idx_room_time (classroom_id, slot_date, start_time),
+  KEY idx_b_teacher_slot (teacher_id, slot_date, start_time, status),
+  KEY idx_b_member_date (member_id, slot_date),
   FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL,
   FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE SET NULL,
   FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL

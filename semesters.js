@@ -59,25 +59,26 @@ export async function ensureCourseHours(memberId, courseId) {
 
 // 打卡 / 撤销打卡时增减已上课时（单位小时）：按该节课的时长累加到每个上课学生的课程台账。
 // delta > 0 累加，delta < 0 回滚；返回受影响的学生数。
-export async function adjustUsedHoursByLesson(lessonId, direction) {
-  const [rows] = await pool.query(
+export async function adjustUsedHoursByLesson(lessonId, direction, conn = null) {
+  // conn 由调用方传入时，所有语句都走同一事务连接（打卡/撤销打卡与课时累加必须原子）；
+  // 未传则退回连接池，兼容手工修正等独立调用。
+  const run = (sql, params) => conn ? conn.query(sql, params) : pool.query(sql, params);
+  const [rows] = await run(
     `SELECT l.id, l.course_id, l.slot_date, l.start_time, l.end_time
      FROM lessons l WHERE l.id=?`, [lessonId]
   );
   if (!rows.length) return 0;
   const l = rows[0];
   if (!l.course_id) return 0; // 没有归属课程，无法归集课时
-  const [dur] = await pool.query(
-    'SELECT ROUND(TIME_TO_SEC(TIMEDIFF(end_time,start_time))/3600, 2) AS h FROM lessons WHERE id=?', [lessonId]
-  );
-  const hours = round2(dur[0]?.h || 0);
+  const hours = round2((minOfTime(l.end_time) - minOfTime(l.start_time)) / 60);
   if (hours <= 0) return 0;
-  const [stu] = await pool.query('SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]);
+  const [stu] = await run('SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]);
   const members = stu.map((r) => r.member_id).filter(Boolean);
   if (!members.length) return 0;
   const delta = direction >= 0 ? hours : -hours;
+  // 插入值与累加值要分开处理：新行不能插入负课时，已存在行按 delta 累加后再兜底 0。
   for (const memberId of members) {
-    await pool.query(
+    await run(
       `INSERT INTO student_course_hours (member_id,course_id,total_hours,used_hours)
        VALUES (?,?,0,GREATEST(?,0))
        ON DUPLICATE KEY UPDATE used_hours = GREATEST(ROUND(used_hours + ?, 2), 0)`,
@@ -85,6 +86,11 @@ export async function adjustUsedHoursByLesson(lessonId, direction) {
     );
   }
   return members.length;
+}
+
+function minOfTime(t) {
+  const [h, m, s] = String(t || '00:00:00').split(':').map(Number);
+  return (h || 0) * 60 + (m || 0) + (s || 0) / 60;
 }
 
 // 学生端课时视图：已上 / 剩余（小时）

@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
-import pool from './db.js';
+import pool, { ensureScheduleIndexes } from './db.js';
 import { mountLessons } from './lessons.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
@@ -448,28 +448,38 @@ api.get('/api/teacher/students', authenticate, requireRole('teacher'), async (re
      ORDER BY created_at DESC`,
     [req.user.teacherId, req.user.teacherId]
   );
-  // 统计：预约/上课记录仍是「节」，课时统一取台账（小时，仅本教师名下课程）
+  // 统计：预约/上课记录仍是「节」，课时统一取台账（小时，仅本教师名下课程）。
+  // 三条聚合一次性 GROUP BY 取出，避免逐学生 3N 次往返（原 upcomings 查询的结果从未被使用，已移除）。
   const ids = rows.map((m) => m.id);
-  const hourRows = ids.length
-    ? await q(
+  let hourMap = new Map(), bkMap = new Map(), rcMap = new Map();
+  if (ids.length) {
+    const [hourRows, bkRows, rcRows] = await Promise.all([
+      q(
         `SELECT h.member_id, COALESCE(SUM(h.used_hours),0) used, COALESCE(SUM(h.total_hours),0) total
          FROM student_course_hours h JOIN courses c ON c.id=h.course_id
          WHERE h.member_id IN (?) AND c.teacher_id=? GROUP BY h.member_id`,
         [ids, req.user.teacherId]
-      )
-    : [];
-  const hourMap = new Map(hourRows.map((h) => [Number(h.member_id), h]));
+      ),
+      q(
+        `SELECT member_id, COUNT(*) c FROM bookings
+         WHERE member_id IN (?) AND teacher_id=? AND status!=3 GROUP BY member_id`,
+        [ids, req.user.teacherId]
+      ),
+      q(
+        `SELECT member_id, COUNT(*) c FROM class_records
+         WHERE member_id IN (?) AND teacher_id=? AND status=1 GROUP BY member_id`,
+        [ids, req.user.teacherId]
+      ),
+    ]);
+    hourMap = new Map(hourRows.map((h) => [Number(h.member_id), h]));
+    bkMap = new Map(bkRows.map((b) => [Number(b.member_id), b.c]));
+    rcMap = new Map(rcRows.map((r) => [Number(r.member_id), r.c]));
+  }
   for (const m of rows) {
-    const [bk] = await q('SELECT COUNT(*) c FROM bookings WHERE member_id=? AND teacher_id=? AND status!=3', [m.id, req.user.teacherId]);
-    const [rc] = await q('SELECT COUNT(*) c FROM class_records WHERE member_id=? AND teacher_id=? AND status=1', [m.id, req.user.teacherId]);
-    const [up] = await q(
-      'SELECT COUNT(*) c FROM bookings WHERE member_id=? AND teacher_id=? AND status IN (1,2) AND slot_date>=CURDATE()',
-      [m.id, req.user.teacherId]
-    );
     const hr = hourMap.get(Number(m.id));
     const total = Number(hr ? hr.total : 0), used = Number(hr ? hr.used : 0);
-    m.booking_count = bk.c;
-    m.record_count = rc.c;
+    m.booking_count = Number(bkMap.get(Number(m.id)) || 0);
+    m.record_count = Number(rcMap.get(Number(m.id)) || 0);
     m.done_hours = used;                   // 已上课时（小时）
     m.upcoming_hours = Math.max(total - used, 0);
     m.hours_total = total;
@@ -1572,27 +1582,41 @@ async function deleteTeacherSlots(req, res) {
   if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ error: '缺少 ids' });
   const tid = await teacherScope(req, req.body.teacherId);
   if (!tid) return res.status(400).json({ error: '未指定教师' });
-  // 先取出这些时段上的有效预约，删除时段时一并取消（否则已预约时段会删不掉，草稿永远保存不上）
-  const booked = await q(
-    `SELECT b.id, b.member_id, b.slot_date, b.start_time
-     FROM bookings b
-     JOIN availability a ON a.teacher_id=b.teacher_id AND a.slot_date=b.slot_date AND a.start_time=b.start_time
-     WHERE a.id IN (?) AND a.teacher_id=? AND b.status IN (1,2)`,
-    [ids, tid]
-  );
-  const r = await q(
-    `DELETE a FROM availability a WHERE a.id IN (?) AND a.teacher_id=?`,
-    [ids, tid]
-  );
-  for (const b of booked) {
-    await q('UPDATE bookings SET status=3 WHERE id=?', [b.id]);
-    await q(
-      `INSERT INTO messages (member_id,type,title,content,related_id)
-       VALUES (?, 'booking_cancel', '课程安排已调整', ?, ?)`,
-      [b.member_id, `教师调整了 ${b.slot_date} ${hhmm(b.start_time)} 的课程安排，原预约已取消，请重新选择时间。`, b.id]
+  // 取出有效预约、删除时段、取消预约并通知必须原子完成：
+  // 否则中途失败会留下「时段已删但预约仍有效」的悬挂数据。统一放进单事务。
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [booked] = await conn.query(
+      `SELECT b.id, b.member_id, b.slot_date, b.start_time
+       FROM bookings b
+       JOIN availability a ON a.teacher_id=b.teacher_id AND a.slot_date=b.slot_date AND a.start_time=b.start_time
+       WHERE a.id IN (?) AND a.teacher_id=? AND b.status IN (1,2)`,
+      [ids, tid]
     );
+    const [r] = await conn.query(
+      `DELETE a FROM availability a WHERE a.id IN (?) AND a.teacher_id=?`,
+      [ids, tid]
+    );
+    if (booked.length) {
+      const bIds = booked.map((b) => b.id);
+      await conn.query('UPDATE bookings SET status=3 WHERE id IN (?)', [bIds]);
+      const msgRows = booked.map((b) => [
+        b.member_id, 'booking_cancel', '课程安排已调整',
+        `教师调整了 ${b.slot_date} ${hhmm(b.start_time)} 的课程安排，原预约已取消，请重新选择时间。`, b.id,
+      ]);
+      await conn.query(
+        `INSERT INTO messages (member_id,type,title,content,related_id) VALUES ?`, [msgRows]
+      );
+    }
+    await conn.commit();
+    res.json({ ok: true, deleted: r.affectedRows || 0, canceled: booked.length });
+  } catch (e) {
+    await conn.rollback();
+    throw e;
+  } finally {
+    conn.release();
   }
-  res.json({ ok: true, deleted: r.affectedRows || 0, canceled: booked.length });
 }
 api.delete('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'), deleteTeacherSlots);
 api.post('/api/app/teacher/slots/delete', authenticate, requireRole('teacher', 'admin'), deleteTeacherSlots);
@@ -1602,8 +1626,9 @@ async function assignSlotInConn(conn, tid, memberId, courseId, slotDate, st, en)
   // 批量保存传的是分钟数，单条接口传 'HH:mm' 字符串，两种都兼容
   const stHms = hhmmss(typeof st === 'number' ? st : minOf(st));
   const enHms = hhmmss(typeof en === 'number' ? en : minOf(en));
+  // FOR UPDATE：本函数只在事务内调用（batch-save / replace），加行锁防止并发重复下单
   const [exist] = await conn.query(
-    'SELECT id FROM bookings WHERE teacher_id=? AND slot_date=? AND start_time=? AND status IN (1,2)',
+    'SELECT id FROM bookings WHERE teacher_id=? AND slot_date=? AND start_time=? AND status IN (1,2) FOR UPDATE',
     [tid, slotDate, stHms]
   );
   if (exist.length) {
@@ -1614,7 +1639,7 @@ async function assignSlotInConn(conn, tid, memberId, courseId, slotDate, st, en)
     return true;
   }
   const [slots] = await conn.query(
-    'SELECT id,status FROM availability WHERE teacher_id=? AND slot_date=? AND start_time=?',
+    'SELECT id,status FROM availability WHERE teacher_id=? AND slot_date=? AND start_time=? FOR UPDATE',
     [tid, slotDate, stHms]
   );
   if (!slots.length || slots[0].status !== 1) return false;
@@ -1837,36 +1862,43 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     );
     const byKey = new Map(existing.map((r) => [`${r.slot_date}|${hhmm(r.start_time)}`, r]));
     const kept = new Set();
-    let created = 0, updated = 0, skipped = 0, assignFail = 0;
+    let skipped = 0, assignFail = 0;
 
-    // 2) 逐条：能复用则更新，否则新增；同一批里重复的 date|start 跳过
+    // 2) 同一批里重复的 date|start 只保留第一条
     const seen = new Set();
+    const deduped = [];
     for (const s of normalized) {
       const key = `${s.date}|${hhmmss(s.st).slice(0, 5)}`;
       if (seen.has(key)) { skipped++; continue; }
       seen.add(key);
+      deduped.push(s);
+    }
+    // 一条多行 UPSERT 取代逐条 UPDATE/INSERT：唯一键 uniq_slot(teacher_id,slot_date,start_time)
+    // 命中即复用原行；ON DUPLICATE 刻意不碰 status，已预约行(status=0)及其 booking 原样保住。
+    // 整学期课表原本要几百次往返，现在只有 1 次。
+    let created = 0, updated = 0;
+    const rows = [];
+    for (const s of deduped) {
+      const key = `${s.date}|${hhmmss(s.st).slice(0, 5)}`;
       const old = byKey.get(key);
-      if (old) {
-        kept.add(old.id);
-        await conn.query(
-          'UPDATE availability SET end_time=?, course_id=?, classroom_id=? WHERE id=?',
-          [hhmmss(s.en), s.cid || null, s.roomId || null, old.id]
-        );
-        updated++;
-      } else {
-        await conn.query(
-          `INSERT INTO availability (teacher_id,course_id,slot_date,start_time,end_time,status,classroom_id)
-           VALUES (?,?,?,?,?,1,?)`,
-          [tid, s.cid || null, s.date, hhmmss(s.st), hhmmss(s.en), s.roomId || null]
-        );
-        created++;
-      }
-      // 指定学生：新增/复用后按该时段下单；已预约则会换人（assignSlotInConn 内部处理）
-      if (s.studentId) {
-        try {
-          if (!await assignSlotInConn(conn, tid, s.studentId, s.cid || null, s.date, s.st, s.en)) assignFail++;
-        } catch { assignFail++; }
-      }
+      if (old) { kept.add(old.id); updated++; }
+      else created++;
+      rows.push([tid, s.cid || null, s.date, hhmmss(s.st), hhmmss(s.en), 1, s.roomId || null]);
+    }
+    if (rows.length) {
+      await conn.query(
+        `INSERT INTO availability (teacher_id,course_id,slot_date,start_time,end_time,status,classroom_id)
+         VALUES ? ON DUPLICATE KEY UPDATE
+           end_time=VALUES(end_time), course_id=VALUES(course_id), classroom_id=VALUES(classroom_id)`,
+        [rows]
+      );
+    }
+    // 指定学生只对显式带 studentId 的时段执行（基线时段 studentId=0，预约由服务端保留）
+    for (const s of deduped) {
+      if (!s.studentId) continue;
+      try {
+        if (!await assignSlotInConn(conn, tid, s.studentId, s.cid || null, s.date, s.st, s.en)) assignFail++;
+      } catch { assignFail++; }
     }
 
     // 3) 库里有、最终课表里没有的时段：删除并取消预约通知
@@ -2222,6 +2254,7 @@ process.on('uncaughtException', (err) => {
 });
 
 const PORT = process.env.PORT || 3001;
-// 建表不阻塞启动：数据库异常时业务接口照常可用，日志写入失败只打 warn
+// 建表/补索引不阻塞启动：数据库异常时业务接口照常可用，失败只打 warn
 ensureErrorLogsTable();
+ensureScheduleIndexes();
 app.listen(PORT, () => console.log(`🎹 GoldenKey server on http://localhost:${PORT}${API_PREFIX}/api`));
