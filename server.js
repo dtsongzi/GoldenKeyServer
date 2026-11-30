@@ -1674,7 +1674,7 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
   const b = req.body || {};
   const items = Array.isArray(b.items) ? b.items : [];
   const removes = Array.isArray(b.removes) ? b.removes.map(Number).filter(Boolean) : [];
-  if (!items.length && !removes.length) return res.status(400).json({ error: '没有待保存的修改' });
+  // 空数组也正常返回成功：保存课表与存快照一样随时可点，不做「有无改动」前置判定
   const tid = await teacherScope(req, b.teacherId);
   if (!tid) return res.status(400).json({ error: '未指定教师' });
 
