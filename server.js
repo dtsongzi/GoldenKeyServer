@@ -6,6 +6,7 @@ import { mountLessons } from './lessons.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
 import { mountSemesters, ensureCourseHours } from './semesters.js';
+import { ensureErrorLogsTable, recordError, mountErrorLogs } from './error-logs.js';
 
 const app = express();
 app.use(cors());
@@ -44,6 +45,15 @@ app.use((req, res, next) => {
   const t0 = Date.now();
   res.on('finish', () => {
     console.log(`[api] ${req.method} ${req.originalUrl} → ${res.statusCode} ${Date.now() - t0}ms`);
+    // 5xx 兜底：handler 直接 res.status(500) 而没抛异常时也能进日志表
+    if (res.statusCode >= 500 && !req._errorLogged) {
+      recordError({
+        source: 'server', level: 'error',
+        message: `HTTP ${res.statusCode} ${req.method} ${barePath(req.originalUrl || req.path)}`,
+        url: req.originalUrl, role: req.user?.role, userId: req.user?.uid || req.user?.username,
+        ip: req.ip, details: { method: req.method, status: res.statusCode, durationMs: Date.now() - t0 },
+      });
+    }
   });
   next();
 });
@@ -1841,6 +1851,9 @@ mountCheckins(api, { authenticate, requireRole });
 // 学期管理 + 学生课程课时台账
 mountSemesters(api, { authenticate, requireRole });
 
+// 错误日志：前端上报 + 管理员查询
+mountErrorLogs(api, { authenticate, requireRole });
+
 // 兜底：挂在 router 末尾，未匹配到任何路由时打日志（否则只有一行无信息的 404，很难查）
 api.use((req, res) => {
   console.log(`[api 404] ${req.method} ${req.originalUrl}`);
@@ -1850,6 +1863,18 @@ api.use((req, res) => {
 // 路由异常统一收口：SQL/逻辑错误立刻返回 500，不再让请求无声挂起
 api.use((err, req, res, next) => {
   console.error(`[api error] ${req.method} ${req.originalUrl}`, err);
+  req._errorLogged = true;
+  recordError({
+    source: 'server',
+    level: 'error',
+    message: `${err && err.message ? err.message : '服务器内部错误'} (${req.method} ${barePath(req.originalUrl || req.path)})`,
+    stack: err && err.stack,
+    url: req.originalUrl,
+    role: req.user?.role,
+    userId: req.user?.uid || req.user?.username,
+    ip: req.ip,
+    details: { method: req.method, path: req.path, query: req.query },
+  });
   if (res.headersSent) return next(err);
   res.status(500).json({ error: '服务器内部错误' });
 });
@@ -1863,5 +1888,20 @@ app.use('/api', (req, res) => {
   res.status(404).json({ error: `接口前缀已改为 ${API_PREFIX}/api`, path: req.originalUrl });
 });
 
+// 进程级异常：pm2 会负责拉起进程，这里先把原因落库，便于事后在后台「错误日志」里定位
+process.on('unhandledRejection', (reason) => {
+  const err = reason instanceof Error ? reason : new Error(String(reason));
+  console.error('[unhandledRejection]', err);
+  recordError({ source: 'server', level: 'error', message: `未处理的 Promise 异常：${err.message}`, stack: err.stack, url: 'process.unhandledRejection', dedupe: false });
+});
+process.on('uncaughtException', (err) => {
+  console.error('[uncaughtException]', err);
+  recordError({ source: 'server', level: 'error', message: `未捕获异常：${err.message}`, stack: err.stack, url: 'process.uncaughtException', dedupe: false });
+  // 与 Node 默认行为一致：留 500ms 写日志，然后退出让 pm2 拉起，避免带病运行
+  setTimeout(() => process.exit(1), 500);
+});
+
 const PORT = process.env.PORT || 3001;
+// 建表不阻塞启动：数据库异常时业务接口照常可用，日志写入失败只打 warn
+ensureErrorLogsTable();
 app.listen(PORT, () => console.log(`🎹 GoldenKey server on http://localhost:${PORT}${API_PREFIX}/api`));

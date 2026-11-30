@@ -543,6 +543,24 @@ CREATE TABLE IF NOT EXISTS admin_users (
   member_id INT NULL COMMENT '学员账号关联的会员ID',
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 错误日志：前端（管理后台/小程序）与服务端错误统一落库，后台管理员可查看
+CREATE TABLE IF NOT EXISTS error_logs (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  source VARCHAR(20) NOT NULL COMMENT '来源：miniprogram/admin/server',
+  level VARCHAR(16) NOT NULL DEFAULT 'error' COMMENT '级别：error/warn/info',
+  message TEXT NOT NULL COMMENT '错误摘要',
+  stack TEXT COMMENT '堆栈 / 上下文',
+  url VARCHAR(500) DEFAULT '' COMMENT '出错页面或接口',
+  details TEXT COMMENT '附加信息（JSON）',
+  role VARCHAR(32) DEFAULT '' COMMENT '上报者角色',
+  user_id VARCHAR(64) DEFAULT '' COMMENT '上报者标识',
+  ip VARCHAR(64) DEFAULT '' COMMENT '来源 IP',
+  created_at DATETIME NOT NULL,
+  KEY idx_logs_created (created_at),
+  KEY idx_logs_source_level (source, level),
+  KEY idx_logs_created_source (created_at, source)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='前端/后端错误日志';
 SQL
 
   # 管理员账号（系统可登录的最低要求，不属于演示数据）
