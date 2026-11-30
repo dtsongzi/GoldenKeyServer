@@ -1788,6 +1788,103 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
   }
 });
 
+// 整张课表替换：客户端提交学期内「最终的完整课表」，服务端自行 diff 对齐，客户端不再传 removes/items。
+// 这样快照与保存的数据结构完全一致（都是整张课表），且不再依赖客户端传来的旧 slot id（快照跨保存后 id 会失效）。
+// 对齐规则（按 date + start_time 为身份）：
+//   - 提交里有、库里也有 → 复用原行（保住预约/status），仅更新 end/course/classroom
+//   - 提交里有、库里没有 → 新增
+//   - 库里有、提交里没有 → 删除并取消预约、通知学员（等价于用户删掉了该时段）
+api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 'admin'), async (req, res) => {
+  const b = req.body || {};
+  const tid = await teacherScope(req, b.teacherId);
+  if (!tid) return res.status(400).json({ error: '未指定教师' });
+  const { from, to } = b;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(from || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(to || '')))
+    return res.status(400).json({ error: '课表日期范围错误' });
+  if (String(from) > String(to)) return res.status(400).json({ error: '开始日期不能晚于结束日期' });
+  const slots = Array.isArray(b.slots) ? b.slots : [];
+
+  // 课程归属与时段合法性先校验，避免事务中途失败
+  const courseIds = [...new Set(slots.map((s) => Number(s.courseId)).filter(Boolean))];
+  const courses = courseIds.length
+    ? await q('SELECT id,teacher_id,status FROM courses WHERE id IN (?)', [courseIds])
+    : [];
+  const courseMap = new Map(courses.map((c) => [String(c.id), c]));
+  const normalized = [];
+  for (const s of slots) {
+    const date = String(s.date || '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date > to)
+      return res.status(400).json({ error: '课表日期超出范围' });
+    const cid = Number(s.courseId) || 0;
+    if (cid) {
+      const c = courseMap.get(String(cid));
+      if (!c || c.status !== 1 || String(c.teacher_id) !== String(tid))
+        return res.status(403).json({ error: '只能安排该教师名下已上架课程' });
+    }
+    const st = minOf(s.start), en = minOf(s.end);
+    if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st || en - st < 30 || st < 6 * 60 || en > 24 * 60)
+      return res.status(400).json({ error: `课表时段不合法：${date} ${s.start || ''}-${s.end || ''}` });
+    normalized.push({ date, st, en, cid, roomId: Number(s.classroomId) || 0, studentId: Number(s.studentId) || 0 });
+  }
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    // 1) 现有时段按 date|start 建索引（含已预约 status=0 的行，一并复用）
+    const [existing] = await conn.query(
+      'SELECT id,slot_date,start_time,course_id,classroom_id FROM availability WHERE teacher_id=? AND slot_date BETWEEN ? AND ?',
+      [tid, from, to]
+    );
+    const byKey = new Map(existing.map((r) => [`${r.slot_date}|${hhmm(r.start_time)}`, r]));
+    const kept = new Set();
+    let created = 0, updated = 0, skipped = 0, assignFail = 0;
+
+    // 2) 逐条：能复用则更新，否则新增；同一批里重复的 date|start 跳过
+    const seen = new Set();
+    for (const s of normalized) {
+      const key = `${s.date}|${hhmmss(s.st).slice(0, 5)}`;
+      if (seen.has(key)) { skipped++; continue; }
+      seen.add(key);
+      const old = byKey.get(key);
+      if (old) {
+        kept.add(old.id);
+        await conn.query(
+          'UPDATE availability SET end_time=?, course_id=?, classroom_id=? WHERE id=?',
+          [hhmmss(s.en), s.cid || null, s.roomId || null, old.id]
+        );
+        updated++;
+      } else {
+        await conn.query(
+          `INSERT INTO availability (teacher_id,course_id,slot_date,start_time,end_time,status,classroom_id)
+           VALUES (?,?,?,?,?,1,?)`,
+          [tid, s.cid || null, s.date, hhmmss(s.st), hhmmss(s.en), s.roomId || null]
+        );
+        created++;
+      }
+      // 指定学生：新增/复用后按该时段下单；已预约则会换人（assignSlotInConn 内部处理）
+      if (s.studentId) {
+        try {
+          if (!await assignSlotInConn(conn, tid, s.studentId, s.cid || null, s.date, s.st, s.en)) assignFail++;
+        } catch { assignFail++; }
+      }
+    }
+
+    // 3) 库里有、最终课表里没有的时段：删除并取消预约通知
+    const delIds = existing.map((r) => r.id).filter((id) => !kept.has(id));
+    const canceled = await cancelBookingsForSlots(conn, tid, delIds);
+    if (delIds.length)
+      await conn.query('DELETE FROM availability WHERE id IN (?) AND teacher_id=?', [delIds, tid]);
+
+    await conn.commit();
+    res.json({ ok: true, created, updated, deleted: delIds.length, canceled, skipped, assignFail, total: normalized.length });
+  } catch (e) {
+    await conn.rollback();
+    res.status(500).json({ error: e.message });
+  } finally {
+    conn.release();
+  }
+});
+
 // 小程序排课页「指定学生」：教师/管理员可读全部学员精简列表
 api.get('/api/app/teacher/members', authenticate, requireRole('teacher', 'admin'), async (req, res) => {
   res.json(await q('SELECT id,name,phone FROM members ORDER BY created_at DESC'));
