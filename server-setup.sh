@@ -377,7 +377,7 @@ CREATE TABLE IF NOT EXISTS classrooms (
   UNIQUE KEY uk_name (name)
 );
 
--- 可用时段（由排课生成，小程序预约用）
+-- 遗留：可约时段（旧网格/旧预约接口兼容用）。统一课表数据源为 lessons + lesson_students，两端业务不再写入本表。
 CREATE TABLE IF NOT EXISTS availability (
   id INT PRIMARY KEY AUTO_INCREMENT,
   teacher_id INT,

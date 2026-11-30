@@ -1,6 +1,7 @@
 // ================= 排课管理：课程实例（lessons） =================
-// 网站排课的单一数据源，与 availability/bookings（小程序预约）各自独立、互不同步。
-// 一节课 = 一位教师 + 一间教室 + 多位学生；支持循环系列、状态标签、学期约束、冲突预检。
+// 全系统课表的唯一数据源：网页端与小程序端共用同一份 lessons + lesson_students。
+// 一节课 = 一位教师 + 一间教室 + 多位学生；学生名单存 lesson_students，学生预约/打卡/课时均基于此。
+// 旧 availability/bookings 表仅供遗留接口兼容，两端业务不再写入。
 import pool from './db.js';
 import { resolveSemesterSlot } from './semesters.js';
 
