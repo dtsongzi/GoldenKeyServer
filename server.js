@@ -1648,7 +1648,8 @@ api.post('/api/app/teacher/slots/reset', authenticate, requireRole('teacher', 'a
   }
   if (String(from) > String(to)) return res.status(400).json({ error: '开始日期不能晚于结束日期' });
 
-  const [rows] = await q(
+  // q() 直接返回行数组（不是 [rows, fields]），不能再解构一层，否则 rows 会变成第一行对象
+  const rows = await q(
     'SELECT id FROM availability WHERE teacher_id=? AND slot_date BETWEEN ? AND ?', [tid, from, to]
   );
   const ids = rows.map((r) => r.id);
