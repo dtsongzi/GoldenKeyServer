@@ -1055,7 +1055,7 @@ api.get('/api/admin/charts', authenticate, requireRole('admin'), async (req, res
   const recordTrend = dates.map(d => ({ date: d, count: rcMap[d] || 0 }));
 
   const courseDist = await q(
-    `SELECT c.title AS name, COUNT(ls.id) AS value
+    `SELECT c.title AS name, COUNT(ls.member_id) AS value
      FROM courses c LEFT JOIN lessons l ON l.course_id=c.id
      LEFT JOIN lesson_students ls ON ls.lesson_id=l.id AND ls.status IN (1,2)
      GROUP BY c.id, c.title HAVING value>0 ORDER BY value DESC LIMIT 8`
@@ -2673,7 +2673,11 @@ api.use((err, req, res, next) => {
     details: { method: req.method, path: req.path, query: req.query },
   });
   if (res.headersSent) return next(err);
-  res.status(500).json({ error: '服务器内部错误' });
+  // 把内部错误摘要一并返回，前端上报日志的 details 里即可看到真实原因（如 Unknown column ...），
+  // 不再只有「服务器内部错误」这种无法排障的通用文案。完整 stack 仍只落服务端日志表。
+  // 只回 err.message（截断），不回 stack/SQL 全文，避免泄露过多内部细节。
+  const detail = err && err.message ? String(err.message).slice(0, 500) : '';
+  res.status(500).json({ error: '服务器内部错误', detail });
 });
 
 // 只有一个前缀：/goldenkey/api/*（网页端、小程序都走这里，不再保留 /api 别名）
