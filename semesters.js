@@ -43,24 +43,27 @@ export async function resolveSemesterSlot(slotDate, givenId) {
   return { ok: true, semester_id: hit.id };
 }
 
-// 报名审核通过时初始化课时台账：总课时取课程 hours，已上课时置 0。
-// 已存在台账则只补总课时（若仍为 0），不覆盖老师已经改过的课时。
+// 报名审核通过时初始化课节台账：总课节取 courses.total_lessons，总时长取 courses.hours（仅教师统计）。
+// 已存在台账则只补 0 值字段，不覆盖老师已经改过的数据。
 export async function ensureCourseHours(memberId, courseId) {
   if (!memberId || !courseId) return;
-  const [c] = await pool.query('SELECT hours FROM courses WHERE id=?', [courseId]);
+  const [c] = await pool.query('SELECT hours, total_lessons FROM courses WHERE id=?', [courseId]);
   const hours = round2(c[0]?.hours || 0);
+  const lessons = Number(c[0]?.total_lessons || 0);
   await pool.query(
-    `INSERT INTO student_course_hours (member_id,course_id,total_hours,used_hours)
-     VALUES (?,?,?,0)
-     ON DUPLICATE KEY UPDATE total_hours = CASE WHEN total_hours=0 THEN VALUES(total_hours) ELSE total_hours END`,
-    [memberId, courseId, hours]
+    `INSERT INTO student_course_hours (member_id,course_id,total_lessons,used_lessons,total_hours,used_hours)
+     VALUES (?,?,?,0,?,0)
+     ON DUPLICATE KEY UPDATE
+       total_lessons = CASE WHEN total_lessons=0 THEN VALUES(total_lessons) ELSE total_lessons END,
+       total_hours = CASE WHEN total_hours=0 THEN VALUES(total_hours) ELSE total_hours END`,
+    [memberId, courseId, lessons, hours]
   );
 }
 
-// 打卡 / 撤销打卡时增减已上课时（单位小时）：按该节课的时长累加到每个上课学生的课程台账。
-// delta > 0 累加，delta < 0 回滚；返回受影响的学生数。
+// 打卡 / 撤销打卡时增减课节台账：used_lessons +1/-1（对外口径），used_hours 同时按节时长累计（仅教师统计）。
+// 学员取消/教师取消不调用本函数，因此不扣学员课节数。
 export async function adjustUsedHoursByLesson(lessonId, direction, conn = null) {
-  // conn 由调用方传入时，所有语句都走同一事务连接（打卡/撤销打卡与课时累加必须原子）；
+  // conn 由调用方传入时，所有语句都走同一事务连接（打卡/撤销打卡与台账累加必须原子）；
   // 未传则退回连接池，兼容手工修正等独立调用。
   const run = (sql, params) => conn ? conn.query(sql, params) : pool.query(sql, params);
   const [rows] = await run(
@@ -69,20 +72,21 @@ export async function adjustUsedHoursByLesson(lessonId, direction, conn = null) 
   );
   if (!rows.length) return 0;
   const l = rows[0];
-  if (!l.course_id) return 0; // 没有归属课程，无法归集课时
+  if (!l.course_id) return 0; // 没有归属课程，无法归集台账
   const hours = round2((minOfTime(l.end_time) - minOfTime(l.start_time)) / 60);
-  if (hours <= 0) return 0;
-  const [stu] = await run('SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]);
+  const [stu] = await run('SELECT member_id FROM lesson_students WHERE lesson_id=? AND status IN (1,2)', [lessonId]);
   const members = stu.map((r) => r.member_id).filter(Boolean);
   if (!members.length) return 0;
-  const delta = direction >= 0 ? hours : -hours;
-  // 插入值与累加值要分开处理：新行不能插入负课时，已存在行按 delta 累加后再兜底 0。
+  const deltaLesson = direction >= 0 ? 1 : -1;
+  const deltaHours = direction >= 0 ? hours : -hours;
   for (const memberId of members) {
     await run(
-      `INSERT INTO student_course_hours (member_id,course_id,total_hours,used_hours)
-       VALUES (?,?,0,GREATEST(?,0))
-       ON DUPLICATE KEY UPDATE used_hours = GREATEST(ROUND(used_hours + ?, 2), 0)`,
-      [memberId, l.course_id, delta, delta]
+      `INSERT INTO student_course_hours (member_id,course_id,total_lessons,used_lessons,total_hours,used_hours)
+       VALUES (?,?,0,GREATEST(?,0),0,GREATEST(?,0))
+       ON DUPLICATE KEY UPDATE
+         used_lessons = GREATEST(used_lessons + ?, 0),
+         used_hours = GREATEST(ROUND(used_hours + ?, 2), 0)`,
+      [memberId, l.course_id, deltaLesson, deltaHours, deltaLesson, deltaHours]
     );
   }
   return members.length;
@@ -93,15 +97,23 @@ function minOfTime(t) {
   return (h || 0) * 60 + (m || 0) + (s || 0) / 60;
 }
 
-// 学生端课时视图：已上 / 剩余（小时）
+// 台账视图：对外一律课节数；小时字段保留仅供教师总体时长统计
 async function hoursView(rows) {
-  return rows.map((r) => ({
-    ...r,
-    total_hours: round2(r.total_hours),
-    used_hours: round2(r.used_hours),
-    remaining_hours: round2(Math.max(round2(r.total_hours) - round2(r.used_hours), 0)),
-    hours_text: `${round2(r.used_hours)} / ${round2(Math.max(round2(r.total_hours) - round2(r.used_hours), 0))} 课时`,
-  }));
+  return rows.map((r) => {
+    const total = Number(r.total_lessons || 0);
+    const used = Number(r.used_lessons || 0);
+    const remaining = Math.max(total - used, 0);
+    return {
+      ...r,
+      total_lessons: total,
+      used_lessons: used,
+      remaining_lessons: remaining,
+      total_hours: round2(r.total_hours),
+      used_hours: round2(r.used_hours),
+      remaining_hours: round2(Math.max(round2(r.total_hours) - round2(r.used_hours), 0)),
+      lessons_text: `${used} / ${remaining} 课节`,
+    };
+  });
 }
 
 export function mountSemesters(api, { authenticate, requireRole }) {
@@ -213,29 +225,41 @@ export function mountSemesters(api, { authenticate, requireRole }) {
     const memberId = Number(req.params.memberId);
     const courseId = Number(req.params.courseId);
     const b = req.body || {};
-    if (b.total_hours == null && b.used_hours == null) return res.status(400).json({ error: '请提供总课时或已上课时' });
+    if (b.total_lessons == null && b.used_lessons == null && b.total_hours == null && b.used_hours == null) {
+      return res.status(400).json({ error: '请提供总课节数或已上课节数' });
+    }
     if (req.user.role === 'teacher') {
       const [own] = await pool.query('SELECT teacher_id FROM courses WHERE id=?', [courseId]);
       if (!own.length || String(own[0].teacher_id) !== String(req.user.teacherId)) {
-        return res.status(403).json({ error: '只能修改自己名下课程的课时' });
+        return res.status(403).json({ error: '只能修改自己名下课程的课节数' });
       }
     }
     const sets = [];
     const vals = [];
+    let bad = '';
+    const intField = (key, column, label) => {
+      if (b[key] == null) return;
+      const v = Number(b[key]);
+      if (!Number.isInteger(v) || v < 0) { bad = `${label}须为非负整数`; return; }
+      sets.push(`${column}=?`); vals.push(v);
+    };
+    intField('total_lessons', 'total_lessons', '总课节数');
+    intField('used_lessons', 'used_lessons', '已上课节数');
+    if (bad) return res.status(400).json({ error: bad });
     if (b.total_hours != null) {
       const v = Number(b.total_hours);
-      if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: '总课时须为非负数字' });
+      if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: '总时长须为非负数字' });
       sets.push('total_hours=?'); vals.push(round2(v));
     }
     if (b.used_hours != null) {
       const v = Number(b.used_hours);
-      if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: '已上课时须为非负数字' });
+      if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: '已上时长须为非负数字' });
       sets.push('used_hours=?'); vals.push(round2(v));
     }
-    // 台账不存在则先补一条（总课时取课程默认值），再按传入字段更新，避免 INSERT 占位值与 SET 参数错位
+    // 台账不存在则先补一条（总课节/时长取课程默认值），再按传入字段更新
     await pool.query(
-      `INSERT INTO student_course_hours (member_id,course_id,total_hours,used_hours)
-       SELECT ?,?,COALESCE(hours,0),0 FROM courses WHERE id=?
+      `INSERT INTO student_course_hours (member_id,course_id,total_lessons,used_lessons,total_hours,used_hours)
+       SELECT ?,?,COALESCE(total_lessons,0),0,COALESCE(hours,0),0 FROM courses WHERE id=?
        ON DUPLICATE KEY UPDATE member_id=member_id`,
       [memberId, courseId, courseId]
     );

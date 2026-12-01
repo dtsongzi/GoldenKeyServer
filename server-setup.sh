@@ -333,16 +333,17 @@ CREATE TABLE IF NOT EXISTS teachers (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
--- 课程（hours = 课程默认总课时，单位小时，与学期无关）
+-- 课程（total_lessons = 报名默认总课节数；hours = 课程总时长，仅供教师总体时长统计）
 CREATE TABLE IF NOT EXISTS courses (
   id INT PRIMARY KEY AUTO_INCREMENT,
   title VARCHAR(120) NOT NULL,
   category VARCHAR(50) DEFAULT '钢琴课',
   description TEXT,
-  cover_image VARCHAR(512),
+  cover_image LONGTEXT COMMENT '课程封面，base64 data URL',
   price DECIMAL(10,2) DEFAULT 0,
   duration_min INT DEFAULT 60,
-  hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '课程默认总课时（小时，与学期无关）',
+  total_lessons INT NOT NULL DEFAULT 0 COMMENT '课程默认总课节数（与学期无关）',
+  hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '课程总时长（小时，仅教师总体时长统计用）',
   teacher_id INT,
   status TINYINT DEFAULT 1 COMMENT '1上架 0下架',
   sort INT DEFAULT 0,
@@ -361,9 +362,11 @@ CREATE TABLE IF NOT EXISTS members (
   openid VARCHAR(64) COMMENT '微信 openid（快捷登录用）',
   source VARCHAR(16) NOT NULL DEFAULT 'admin' COMMENT 'admin 后台录入 / self 小程序自助注册',
   balance DECIMAL(10,2) DEFAULT 0 COMMENT '账户余额',
+  status TINYINT NOT NULL DEFAULT 1 COMMENT '1正常 0封禁 2已删除',
   remark VARCHAR(255),
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE KEY uk_members_openid (openid)
+  UNIQUE KEY uk_members_openid (openid),
+  KEY idx_members_status (status)
 );
 
 -- 教室（琴房）
@@ -476,13 +479,18 @@ CREATE TABLE IF NOT EXISTS lessons (
   KEY idx_room_time (classroom_id, slot_date, start_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='排课课程实例（网站排课，与小程序预约各自独立）';
 
--- 课程-学生（一节课多学生）
+-- 课程-学生（一节课多学生）；status: 1预约中 2已确认 3已取消
 CREATE TABLE IF NOT EXISTS lesson_students (
   lesson_id INT NOT NULL,
   member_id INT NOT NULL,
+  status TINYINT NOT NULL DEFAULT 2 COMMENT '1预约中 2已确认 3已取消',
+  requested_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  approved_at DATETIME NULL,
   PRIMARY KEY (lesson_id, member_id),
-  KEY idx_member (member_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='课程-学生（一节课多学生）';
+  KEY idx_member (member_id),
+  KEY idx_lesson_status (lesson_id, status),
+  KEY idx_member_status (member_id, status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='课程-学生（一节课多学生，含预约审核状态）';
 
 -- 教师课程打卡记录（一节课一次，幂等）
 CREATE TABLE IF NOT EXISTS lesson_checkins (
@@ -490,11 +498,13 @@ CREATE TABLE IF NOT EXISTS lesson_checkins (
   lesson_id INT NOT NULL COMMENT '关联 lessons.id',
   teacher_id INT NULL COMMENT '打卡教师（冗余便于统计）',
   slot_date DATE NOT NULL COMMENT '课程日期',
+  type VARCHAR(20) NOT NULL DEFAULT 'normal' COMMENT 'normal打卡 makeup补打卡 student_cancel学员取消 teacher_cancel教师取消',
   note VARCHAR(255) NULL COMMENT '打卡备注',
   checked_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY uk_lesson (lesson_id),
-  KEY idx_teacher_date (teacher_id, slot_date)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='教师课程打卡记录';
+  KEY idx_teacher_date (teacher_id, slot_date),
+  KEY idx_type (type)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='教师课程打卡/取消记录';
 
 -- 学期（管理员录入完整名称，日期范围由管理员指定）
 CREATE TABLE IF NOT EXISTS semesters (
@@ -510,18 +520,21 @@ CREATE TABLE IF NOT EXISTS semesters (
   KEY idx_dates (start_date, end_date)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='学期';
 
--- 学生课程课时台账（每学生每门课一条，与学期无关，单位小时）
+-- 学生课程课节台账（每学生每门课一条，与学期无关）
+-- total_lessons/used_lessons 为对外口径的课节数；total_hours/used_hours 仅供教师总体时长统计
 CREATE TABLE IF NOT EXISTS student_course_hours (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   member_id INT NOT NULL COMMENT '学员',
   course_id INT NOT NULL COMMENT '课程',
-  total_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '总课时（小时）',
-  used_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '已上课时（小时）',
+  total_lessons INT NOT NULL DEFAULT 0 COMMENT '总课节数',
+  used_lessons INT NOT NULL DEFAULT 0 COMMENT '已上课节数',
+  total_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '总时长（小时，仅教师统计用）',
+  used_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '已上时长（小时，仅教师统计用）',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   UNIQUE KEY uk_member_course (member_id, course_id),
   KEY idx_member (member_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='学生课程课时台账（与学期无关）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='学生课程课节台账（与学期无关）';
 
 -- 会员消息
 CREATE TABLE IF NOT EXISTS messages (
@@ -544,7 +557,10 @@ CREATE TABLE IF NOT EXISTS admin_users (
   role VARCHAR(20) NOT NULL DEFAULT 'admin' COMMENT 'admin 管理员 / teacher 教师 / student 学员',
   teacher_id INT NULL COMMENT '教师账号关联的教师ID',
   member_id INT NULL COMMENT '学员账号关联的会员ID',
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  is_initial TINYINT NOT NULL DEFAULT 0 COMMENT '1当前密码仍为初始密码',
+  initial_password VARCHAR(64) NULL COMMENT '初始密码（管理员页展示）',
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_admin_member (member_id)
 );
 
 -- 错误日志：前端（管理后台/小程序）与服务端错误统一落库，后台管理员可查看

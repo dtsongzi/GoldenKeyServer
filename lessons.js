@@ -191,6 +191,14 @@ function checkOwner(req, row) {
 export function mountLessons(app, { q, authenticate }) {
   const base = '/api/admin/lessons';
 
+  // 管理员只读：网站端管理员只能查看教师课表，所有写操作必须由教师本人完成。
+  const teacherWriteOnly = (req, res, next) => {
+    if (req.user && req.user.role === 'admin') {
+      return res.status(403).json({ error: '管理员只能查看教师课表，不能代教师排课' });
+    }
+    next();
+  };
+
   // 列表（筛选：教师 / 教室 / 学生 / 状态 / 日期区间）
   app.get(base, authenticate, async (req, res) => {
     res.json(await listLessons(req, req.query));
@@ -212,7 +220,7 @@ export function mountLessons(app, { q, authenticate }) {
   });
 
   // 撤销 / 重做：把一批课程恢复到指定快照（含显式 id 与学生关联）
-  app.post(`${base}/restore`, authenticate, async (req, res) => {
+  app.post(`${base}/restore`, authenticate, teacherWriteOnly, async (req, res) => {
     const { ids = [], lessons = [] } = req.body || {};
     if (req.user.role === 'teacher' && lessons.some((l) => String(l.teacher_id) !== String(req.user.teacherId))) {
       return res.status(403).json({ error: '只能恢复自己名下的课程' });
@@ -255,7 +263,7 @@ export function mountLessons(app, { q, authenticate }) {
 
   // 一键重置：删除某学期（或任意日期范围）内的全部课程，教师只能重置本人课表。
   // 重置完成后客户端直接退出编辑态并清空草稿，结果即时生效无需再点保存。
-  app.post(`${base}/reset`, authenticate, async (req, res) => {
+  app.post(`${base}/reset`, authenticate, teacherWriteOnly, async (req, res) => {
     const b = req.body || {};
     let from = b.from, to = b.to;
     if (b.semesterId) {
@@ -267,12 +275,14 @@ export function mountLessons(app, { q, authenticate }) {
     if (!dateOk(from) || !dateOk(to)) return res.status(400).json({ error: '请选择重置范围或学期' });
     if (String(from) > String(to)) return res.status(400).json({ error: '开始日期不能晚于结束日期' });
 
-    const teacherId = req.user.role === 'admin' ? numOrNull(b.teacherId) : req.user.teacherId;
+    // 教师强制本人；管理员已被 teacherWriteOnly 拦截。按学期 ID 精确范围删除，避免日期边界残留。
+    const teacherId = req.user.teacherId;
     const p = [from, to];
     let sql = 'SELECT id,teacher_id FROM lessons WHERE slot_date BETWEEN ? AND ?';
+    if (b.semesterId) { sql += ' AND semester_id=?'; p.push(Number(b.semesterId)); }
     if (teacherId) { sql += ' AND teacher_id=?'; p.push(teacherId); }
     const rows = await pool.query(sql, p).then(([r]) => r);
-    if (req.user.role !== 'admin' && rows.some((r) => !checkOwner(req, r))) {
+    if (rows.some((r) => !checkOwner(req, r))) {
       return res.status(403).json({ error: '只能重置自己名下的课程' });
     }
     const ids = rows.map((r) => r.id);
@@ -280,8 +290,31 @@ export function mountLessons(app, { q, authenticate }) {
     try {
       await conn.beginTransaction();
       if (ids.length) {
+        // 回滚已计入的课节台账，避免重置后课时残留
+        const [checked] = await conn.query(
+          `SELECT l.id AS lesson_id, l.course_id, ls.member_id,
+                  ROUND(TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600,2) AS hrs
+           FROM lessons l
+           JOIN lesson_checkins ck ON ck.lesson_id=l.id AND ck.type IN ('normal','makeup')
+           JOIN lesson_students ls ON ls.lesson_id=l.id
+           WHERE l.id IN (?)`, [ids]
+        );
+        for (const r of checked) {
+          await conn.query(
+            `UPDATE student_course_hours SET used_lessons=GREATEST(used_lessons-1,0),
+             used_hours=GREATEST(ROUND(used_hours-?,2),0) WHERE member_id=? AND course_id=?`,
+            [Number(r.hrs) || 0, r.member_id, r.course_id]
+          );
+        }
         await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
+        await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ids]);
         await conn.query('DELETE FROM lessons WHERE id IN (?)', [ids]);
+      }
+      // 清理遗留可约时段，防止前端旧视图仍看到「课表残留」
+      if (teacherId) {
+        await conn.query(
+          'DELETE FROM availability WHERE teacher_id=? AND slot_date BETWEEN ? AND ?', [teacherId, from, to]
+        );
       }
       await conn.commit();
       res.json({ ok: true, deleted: ids.length, ids, from, to });
@@ -292,7 +325,7 @@ export function mountLessons(app, { q, authenticate }) {
   });
 
   // 新建单节
-  app.post(base, authenticate, async (req, res) => {
+  app.post(base, authenticate, teacherWriteOnly, async (req, res) => {
     const b = req.body || {};
     const tid = req.user.role === 'admin' ? numOrNull(b.teacher_id) : req.user.teacherId;
     const body = { ...b, teacher_id: tid };
@@ -329,7 +362,7 @@ export function mountLessons(app, { q, authenticate }) {
 
   // 批量创建：按重复规则排课原本是「每节一次 HTTP + 一次事务」，每天重复最多 400 次往返。
   // 这里一次请求校验全部、一次事务写入全部，逐条 INSERT 复用同一连接（无跨网开销，id 精确可回传）。
-  app.post(`${base}/batch`, authenticate, async (req, res) => {
+  app.post(`${base}/batch`, authenticate, teacherWriteOnly, async (req, res) => {
     const b = req.body || {};
     const items = Array.isArray(b.lessons) ? b.lessons : [];
     const removeIds = [...new Set((Array.isArray(b.removeIds) ? b.removeIds : []).map(Number).filter(Boolean))];
@@ -417,7 +450,7 @@ export function mountLessons(app, { q, authenticate }) {
   });
 
   // 修改整个系列（统一改字段；只允许修改传入的字段）
-  app.put(`${base}/series/:seriesId`, authenticate, async (req, res) => {
+  app.put(`${base}/series/:seriesId`, authenticate, teacherWriteOnly, async (req, res) => {
     const { seriesId } = req.params;
     const b = req.body || {};
     const rows = await q('SELECT * FROM lessons WHERE series_id=?', [seriesId]);
@@ -453,7 +486,7 @@ export function mountLessons(app, { q, authenticate }) {
   });
 
   // 删除整个系列
-  app.delete(`${base}/series/:seriesId`, authenticate, async (req, res) => {
+  app.delete(`${base}/series/:seriesId`, authenticate, teacherWriteOnly, async (req, res) => {
     const rows = await q('SELECT id,teacher_id FROM lessons WHERE series_id=?', [req.params.seriesId]);
     if (!rows.length) return res.json({ ok: true, deleted: 0 });
     if (!rows.every((r) => checkOwner(req, r))) return res.status(403).json({ error: '只能删除自己名下的课程' });
@@ -470,7 +503,7 @@ export function mountLessons(app, { q, authenticate }) {
   });
 
   // 复制单节（右键菜单）
-  app.post(`${base}/:id/duplicate`, authenticate, async (req, res) => {
+  app.post(`${base}/:id/duplicate`, authenticate, teacherWriteOnly, async (req, res) => {
     const [row] = await q('SELECT * FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
     if (!checkOwner(req, row)) return res.status(403).json({ error: '无权复制该课程' });
@@ -487,7 +520,7 @@ export function mountLessons(app, { q, authenticate }) {
   });
 
   // 修改单节；属于系列时默认脱离系列变成独立单次课（scope=series 走上面的系列接口）
-  app.put(`${base}/:id`, authenticate, async (req, res) => {
+  app.put(`${base}/:id`, authenticate, teacherWriteOnly, async (req, res) => {
     const [row] = await q('SELECT * FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
     if (!checkOwner(req, row)) return res.status(403).json({ error: '只能修改自己名下的课程' });
@@ -550,7 +583,7 @@ export function mountLessons(app, { q, authenticate }) {
   });
 
   // 删除单节
-  app.delete(`${base}/:id`, authenticate, async (req, res) => {
+  app.delete(`${base}/:id`, authenticate, teacherWriteOnly, async (req, res) => {
     const [row] = await q('SELECT id,teacher_id FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
     if (!checkOwner(req, row)) return res.status(403).json({ error: '只能删除自己名下的课程' });

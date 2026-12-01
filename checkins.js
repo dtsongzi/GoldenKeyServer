@@ -1,11 +1,13 @@
 // ================= 教师课程打卡 =================
 // 数据源为排课管理的正式课次 lessons；打卡记录 lesson_checkins（一节课一次，幂等）。
-// 打卡只允许对「当天」的课程操作（服务端强校验，防止绕过前端）。
+// 类型：normal 打卡 / makeup 补打卡 / student_cancel 学员取消 / teacher_cancel 教师取消。
+// 仅 normal/makeup 累加学员课节；两种取消只记状态，不扣课节。
 // 教师只能看/打卡自己的课；管理员可指定 teacherId 查看任意教师。
 import pool from './db.js';
 import { adjustUsedHoursByLesson, currentSemester } from './semesters.js';
 
 const dateOk = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+const CHECKIN_TYPES = ['normal', 'makeup', 'student_cancel', 'teacher_cancel'];
 function todayStr() {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -15,7 +17,7 @@ const SELECT_LESSON = `
   SELECT l.id, l.course_id, COALESCE(l.title, c.title) AS title,
          l.teacher_id, t.name AS teacher_name, l.classroom_id, cr.name AS classroom_name,
          l.slot_date, l.start_time, l.end_time, l.lesson_status, l.remark, l.semester_id,
-         ck.id AS checkin_id, ck.checked_at, ck.note AS checkin_note,
+         ck.id AS checkin_id, ck.checked_at, ck.note AS checkin_note, ck.type AS checkin_raw_type,
          CASE WHEN ck.id IS NOT NULL AND DATE(ck.checked_at) <> l.slot_date THEN 1 ELSE 0 END AS is_makeup
   FROM lessons l
   LEFT JOIN courses c ON c.id=l.course_id
@@ -33,18 +35,29 @@ async function scopeTeacher(req, rawId) {
 }
 
 async function studentsOf(lessonIds) {
-  const map = {};
+  const approved = {};
+  const pending = {};
   const uniq = [...new Set(lessonIds.map(Number).filter(Boolean))];
-  if (!uniq.length) return map;
+  if (!uniq.length) return { approved, pending };
   const [rows] = await pool.query(
-    `SELECT ls.lesson_id, m.id, m.name FROM lesson_students ls
-     LEFT JOIN members m ON m.id=ls.member_id WHERE ls.lesson_id IN (?)`,
+    `SELECT ls.lesson_id, ls.member_id AS id, ls.status, m.name
+     FROM lesson_students ls LEFT JOIN members m ON m.id=ls.member_id
+     WHERE ls.lesson_id IN (?) AND ls.status IN (1,2)`,
     [uniq]
   );
   rows.forEach((r) => {
-    (map[r.lesson_id] || (map[r.lesson_id] = [])).push({ id: r.id, name: r.name || `学员${r.id}` });
+    const item = { id: r.id, name: r.name || `学员${r.id}`, status: Number(r.status) };
+    const bucket = Number(r.status) === 1 ? pending : approved;
+    (bucket[r.lesson_id] || (bucket[r.lesson_id] = [])).push(item);
   });
-  return map;
+  return { approved, pending };
+}
+
+function normalizeType(r) {
+  if (!r.checkin_id) return '';
+  const t = String(r.checkin_raw_type || '').toLowerCase();
+  if (CHECKIN_TYPES.includes(t)) return t;
+  return Number(r.is_makeup) ? 'makeup' : 'normal';
 }
 
 async function listLessonsWithCheckin(req, { from, to, teacherId }) {
@@ -56,15 +69,16 @@ async function listLessonsWithCheckin(req, { from, to, teacherId }) {
   if (dateOk(to)) { sql += ' AND l.slot_date<=?'; p.push(to); }
   sql += ' ORDER BY l.slot_date, l.start_time, l.id';
   const [rows] = await pool.query(sql, p);
-  const sm = await studentsOf(rows.map((r) => r.id));
+  const { approved, pending } = await studentsOf(rows.map((r) => r.id));
   const sem = await currentSemester();
   const today = todayStr();
   return rows.map((r) => {
-    const students = sm[r.id] || [];
+    const students = approved[r.id] || [];
+    const pendingStudents = pending[r.id] || [];
     const inCurrentSemester = !!sem && r.semester_id != null && String(r.semester_id) === String(sem.id);
-    // 未来课程不出现打卡/补打卡按钮；当天=打卡，过去=补打卡。
-    // 未指定学员时仍返回可打卡标记，由小程序端把按钮置灰，引导先点名单指定学员。
-    const canMarkBase = inCurrentSemester && r.lesson_status === 'normal' && !r.checkin_id && r.slot_date <= today;
+    // 未来课程不出现任何打卡/取消按钮；当天=打卡，过去=补打卡。
+    const canMarkBase = inCurrentSemester && r.lesson_status === 'normal' && !r.checkin_id;
+    const canCancelBase = inCurrentSemester && r.lesson_status === 'normal' && !r.checkin_id && r.slot_date <= today;
     return {
       ...r,
       checked: !!r.checkin_id,
@@ -72,15 +86,16 @@ async function listLessonsWithCheckin(req, { from, to, teacherId }) {
       inCurrentSemester,
       canCheckin: canMarkBase && r.slot_date === today,
       canMakeup: canMarkBase && r.slot_date < today,
-      checkinType: !r.checkin_id ? '' : (Number(r.is_makeup) ? 'makeup' : 'normal'),
+      canCancel: canCancelBase,
+      checkinType: normalizeType(r),
       students,
+      pendingStudents,
     };
   });
 }
 
 export function mountCheckins(api, { authenticate, requireRole }) {
   const base = '/api/checkins';
-
   const teacherOnly = [authenticate, requireRole('teacher', 'admin')];
 
   // 打卡模块：区间内教师课程（含打卡状态、是否可打卡、学生）
@@ -89,8 +104,7 @@ export function mountCheckins(api, { authenticate, requireRole }) {
   });
 
   // 切换本节课学员名单（不触发打卡）：教师只能改本人的课；管理员不限。
-  // 已打卡课程锁定名单，必须先撤销打卡后才能修改，避免课时台账与名单脱节。
-  // 允许提交空名单以清空学员；清空后服务端不再允许打卡，前端按钮置灰。
+  // 已打卡课程锁定名单，必须先撤销打卡后才能修改；允许提交空名单清空。
   api.post(`${base}/lessons/:lessonId/students`, ...teacherOnly, async (req, res) => {
     const lessonId = Number(req.params.lessonId);
     if (!lessonId) return res.status(400).json({ error: '缺少课程 ID' });
@@ -109,10 +123,10 @@ export function mountCheckins(api, { authenticate, requireRole }) {
         return res.status(403).json({ error: '只能修改本人的课程' });
       }
       if (memberIds.length) {
-        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?)', [memberIds]);
+        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?) AND status=1', [memberIds]);
         if (mem.length !== memberIds.length) {
           await conn.rollback();
-          return res.status(400).json({ error: '所选学员不存在' });
+          return res.status(400).json({ error: '所选学员不存在或已封禁' });
         }
       }
       const [ck] = await conn.query('SELECT id FROM lesson_checkins WHERE lesson_id=?', [lessonId]);
@@ -123,8 +137,8 @@ export function mountCheckins(api, { authenticate, requireRole }) {
       await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
       if (memberIds.length) {
         await conn.query(
-          'INSERT INTO lesson_students (lesson_id, member_id) VALUES ?',
-          [memberIds.map((id) => [lessonId, id])]
+          'INSERT INTO lesson_students (lesson_id, member_id, status) VALUES ?',
+          [memberIds.map((id) => [lessonId, id, 2])]
         );
       }
       await conn.commit();
@@ -141,89 +155,95 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     }
   });
 
-  // 执行打卡：只能对当天、本人（或管理员指定）的正常课次打卡；幂等
+  // 执行打卡 / 补打卡 / 学员取消 / 教师取消
   api.post(base, ...teacherOnly, async (req, res) => {
     const b = req.body || {};
     const lessonId = Number(b.lessonId);
     if (!lessonId) return res.status(400).json({ error: '缺少课程 ID' });
+    const requested = String(b.type || '').toLowerCase();
+    if (requested && !CHECKIN_TYPES.includes(requested)) {
+      return res.status(400).json({ error: '未知的打卡类型' });
+    }
     const [lesson] = await pool.query(
       'SELECT id, teacher_id, slot_date, semester_id, lesson_status FROM lessons WHERE id=?', [lessonId]
     );
     if (!lesson.length) return res.status(404).json({ error: '课程不存在' });
     const l = lesson[0];
-    // 权限：教师只能打自己的课；管理员不限
     if (req.user.role !== 'admin' && String(l.teacher_id) !== String(req.user.teacherId)) {
       return res.status(403).json({ error: '只能打卡本人的课程' });
     }
-    // 只允许当前学期的课程记录：当天=打卡，非当天=补打卡
     const sem = await currentSemester();
     if (!sem || l.semester_id == null || String(l.semester_id) !== String(sem.id)) {
-      return res.status(400).json({ error: '只能打卡或补打卡当前学期的课程' });
+      return res.status(400).json({ error: '只能处理当前学期的课程' });
     }
     const today = todayStr();
-    if (l.slot_date > today) return res.status(400).json({ error: '未来日期不能打卡' });
-    const isMakeup = l.slot_date !== today;
-    if (l.lesson_status !== 'normal') return res.status(400).json({ error: '请假 / 停课的课程不能打卡' });
-    // 名单由打卡页的名单入口单独维护；这里只兜底校验，正常流程下按钮在无学员时已置灰。
-    const [stu] = await pool.query('SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]);
+    if (l.slot_date > today) return res.status(400).json({ error: '未来日期不能打卡或取消' });
+    if (l.lesson_status !== 'normal' && !requested.startsWith('cancel')) {
+      return res.status(400).json({ error: '请假 / 停课的课程不能打卡' });
+    }
+    const isCancel = requested === 'student_cancel' || requested === 'teacher_cancel';
+    const type = requested || (l.slot_date === today ? 'normal' : 'makeup');
+
+    const [stu] = await pool.query(
+      'SELECT member_id FROM lesson_students WHERE lesson_id=? AND status=2', [lessonId]
+    );
     const memberIds = Array.isArray(b.memberIds)
       ? [...new Set(b.memberIds.map(Number).filter(Boolean))]
       : [];
-    if (!stu.length && !memberIds.length)
+    // 只有正常打卡/补打卡才要求有学员；取消操作允许无学员课程直接记录。
+    if (!isCancel && !stu.length && !memberIds.length)
       return res.status(400).json({ error: '该节课没有学生信息，请先指定学员' });
 
-    // 幂等：UNIQUE(lesson_id)，重复提交直接返回已打卡。
-    // 名单写入 + 打卡记录 + 课时累加必须同一事务：否则中途失败会留下「已打卡但课时没计」，
-    // 且因幂等唯一键存在，重试只会返回 already，课时永远补不上。
     const note = String(b.note || '').trim().slice(0, 255);
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      // 仅当原本无学员时按提交名单写入，避免误覆盖已排好的名单
       if (!stu.length && memberIds.length) {
-        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?)', [memberIds]);
+        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?) AND status=1', [memberIds]);
         if (mem.length !== memberIds.length) {
           await conn.rollback();
-          return res.status(400).json({ error: '所选学员不存在' });
+          return res.status(400).json({ error: '所选学员不存在或已封禁' });
         }
         await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
-        await conn.query('INSERT INTO lesson_students (lesson_id, member_id) VALUES ?',
-          [memberIds.map((id) => [lessonId, id])]);
+        await conn.query(
+          'INSERT INTO lesson_students (lesson_id, member_id, status) VALUES ?',
+          [memberIds.map((id) => [lessonId, id, 2])]
+        );
       }
       const [r] = await conn.query(
-        'INSERT INTO lesson_checkins (lesson_id, teacher_id, slot_date, note) VALUES (?,?,?,?)',
-        [lessonId, l.teacher_id, l.slot_date, note || null]
+        'INSERT INTO lesson_checkins (lesson_id, teacher_id, slot_date, type, note) VALUES (?,?,?,?,?)',
+        [lessonId, l.teacher_id, l.slot_date, type, note || null]
       );
-      // 打卡成功 = 这节课实际上了：按课时时长（结束-开始，小时）累加到每个上课学生的课程台账
-      await adjustUsedHoursByLesson(lessonId, +1, conn);
+      // 学员取消 / 教师取消不扣学员课节数
+      if (!isCancel) await adjustUsedHoursByLesson(lessonId, +1, conn);
       await conn.commit();
-      res.json({ ok: true, id: r.insertId, already: false, type: isMakeup ? 'makeup' : 'normal' });
+      res.json({ ok: true, id: r.insertId, already: false, type });
     } catch (e) {
       await conn.rollback();
-      if (e.code === 'ER_DUP_ENTRY') return res.json({ ok: true, already: true, type: isMakeup ? 'makeup' : 'normal' });
+      if (e.code === 'ER_DUP_ENTRY') return res.json({ ok: true, already: true, type });
       throw e;
     } finally {
       conn.release();
     }
   });
 
-  // 撤销打卡（误操作兜底，教师本人或管理员）
+  // 撤销打卡/取消记录：只有 normal/makeup 才回滚课节
   api.delete(`${base}/:lessonId`, ...teacherOnly, async (req, res) => {
     const lessonId = Number(req.params.lessonId);
-    const rows = await pool.query(
-      `SELECT ck.id, l.teacher_id FROM lesson_checkins ck
+    const [rows] = await pool.query(
+      `SELECT ck.id, ck.type, l.teacher_id FROM lesson_checkins ck
        JOIN lessons l ON l.id=ck.lesson_id WHERE ck.lesson_id=?`, [lessonId]
     );
-    if (!rows[0].length) return res.json({ ok: true, removed: false });
-    if (req.user.role !== 'admin' && String(rows[0][0].teacher_id) !== String(req.user.teacherId)) {
-      return res.status(403).json({ error: '只能撤销本人的打卡' });
+    if (!rows.length) return res.json({ ok: true, removed: false });
+    if (req.user.role !== 'admin' && String(rows[0].teacher_id) !== String(req.user.teacherId)) {
+      return res.status(403).json({ error: '只能撤销本人的记录' });
     }
-    // 撤销打卡 + 回滚课时同一事务，避免只撤了打卡却残留课时（或反之）
+    const wasCounted = rows[0].type !== 'student_cancel' && rows[0].type !== 'teacher_cancel';
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
       await conn.query('DELETE FROM lesson_checkins WHERE lesson_id=?', [lessonId]);
-      await adjustUsedHoursByLesson(lessonId, -1, conn);
+      if (wasCounted) await adjustUsedHoursByLesson(lessonId, -1, conn);
       await conn.commit();
       res.json({ ok: true, removed: true });
     } catch (e) {
@@ -234,7 +254,7 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     }
   });
 
-  // 打卡统计：月份汇总 + 每日分布 + 打卡明细（天视图按 date 过滤 details）
+  // 打卡统计：月份/学期汇总 + 每日分布 + 明细
   api.get(`${base}/stats`, ...teacherOnly, async (req, res) => {
     const month = String(req.query.month || '').slice(0, 7);
     const semesterId = Number(req.query.semesterId || 0);
@@ -251,50 +271,44 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     } else {
       if (!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ error: '请提供有效的月份 YYYY-MM 或学期 ID' });
       from = `${month}-01`;
-      // 月份最后一天：不能写死 31（如 11 月只有 30 天，MySQL 会直接报错）
       const [y, m] = month.split('-').map(Number);
       const lastDay = new Date(y, m, 0).getDate();
       to = `${month}-${String(lastDay).padStart(2, '0')}`;
     }
     const rows = await listLessonsWithCheckin(req, { from, to, teacherId: req.query.teacherId });
 
+    const emptyDay = () => ({ total: 0, checked: 0, normal: 0, makeup: 0, student_cancel: 0, teacher_cancel: 0 });
     const byDay = {};
-    let total = 0, checked = 0, normal = 0, makeup = 0;
+    const summary = { total: 0, checked: 0, normal: 0, makeup: 0, student_cancel: 0, teacher_cancel: 0, unchecked: 0, rate: 0 };
     rows.forEach((r) => {
-      total += 1;
-      if (r.checked) {
-        checked += 1;
-        if (r.checkinType === 'makeup') makeup += 1;
-        else normal += 1;
-      }
+      summary.total += 1;
       const d = r.slot_date;
-      if (!byDay[d]) byDay[d] = { date: d, total: 0, checked: 0, normal: 0, makeup: 0 };
+      if (!byDay[d]) byDay[d] = { date: d, ...emptyDay() };
       byDay[d].total += 1;
       if (r.checked) {
+        summary.checked += 1;
         byDay[d].checked += 1;
-        if (r.checkinType === 'makeup') byDay[d].makeup += 1;
-        else byDay[d].normal += 1;
+        const key = CHECKIN_TYPES.includes(r.checkinType) ? r.checkinType : 'normal';
+        summary[key] += 1;
+        byDay[d][key] += 1;
       }
     });
+    summary.unchecked = summary.total - summary.checked;
+    summary.rate = summary.total ? Math.round(summary.checked * 100 / summary.total) : 0;
     const detailDate = dateOk(req.query.date) ? req.query.date : '';
-    // 明细列出所选日期（或整月）的全部课程，逐节标注打卡/未打卡状态（不再只返回已打卡）
     const details = rows
       .filter((r) => !detailDate || r.slot_date === detailDate)
       .map((r) => ({
         lessonId: r.id, date: r.slot_date, start_time: r.start_time, end_time: r.end_time,
         title: r.title, teacher_name: r.teacher_name, classroom_name: r.classroom_name,
         checked: !!r.checked, canCheckin: !!r.canCheckin, canMakeup: !!r.canMakeup,
-        checkinType: r.checkinType, lesson_status: r.lesson_status,
+        canCancel: !!r.canCancel, checkinType: r.checkinType, lesson_status: r.lesson_status,
         checked_at: r.checked_at, note: r.checkin_note,
-        students: r.students,
+        students: r.students, pendingStudents: r.pendingStudents,
       }));
 
     res.json({
-      scope, semester, from, to, month,
-      summary: {
-        total, checked, normal, makeup, unchecked: total - checked,
-        rate: total ? Math.round(checked * 100 / total) : 0,
-      },
+      scope, semester, from, to, month, summary,
       days: Object.keys(byDay).sort().map((k) => byDay[k]),
       details,
     });
