@@ -90,11 +90,11 @@ export function mountCheckins(api, { authenticate, requireRole }) {
 
   // 切换本节课学员名单（不触发打卡）：教师只能改本人的课；管理员不限。
   // 已打卡课程锁定名单，必须先撤销打卡后才能修改，避免课时台账与名单脱节。
+  // 允许提交空名单以清空学员；清空后服务端不再允许打卡，前端按钮置灰。
   api.post(`${base}/lessons/:lessonId/students`, ...teacherOnly, async (req, res) => {
     const lessonId = Number(req.params.lessonId);
     if (!lessonId) return res.status(400).json({ error: '缺少课程 ID' });
     const memberIds = [...new Set((Array.isArray(req.body?.memberIds) ? req.body.memberIds : []).map(Number).filter(Boolean))];
-    if (!memberIds.length) return res.status(400).json({ error: '请至少选择一位学员' });
 
     const conn = await pool.getConnection();
     try {
@@ -108,10 +108,12 @@ export function mountCheckins(api, { authenticate, requireRole }) {
         await conn.rollback();
         return res.status(403).json({ error: '只能修改本人的课程' });
       }
-      const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?)', [memberIds]);
-      if (mem.length !== memberIds.length) {
-        await conn.rollback();
-        return res.status(400).json({ error: '所选学员不存在' });
+      if (memberIds.length) {
+        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?)', [memberIds]);
+        if (mem.length !== memberIds.length) {
+          await conn.rollback();
+          return res.status(400).json({ error: '所选学员不存在' });
+        }
       }
       const [ck] = await conn.query('SELECT id FROM lesson_checkins WHERE lesson_id=?', [lessonId]);
       if (ck.length) {
@@ -119,10 +121,12 @@ export function mountCheckins(api, { authenticate, requireRole }) {
         return res.status(400).json({ error: '已打卡课程请先撤销打卡后再修改学员' });
       }
       await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
-      await conn.query(
-        'INSERT INTO lesson_students (lesson_id, member_id) VALUES ?',
-        [memberIds.map((id) => [lessonId, id])]
-      );
+      if (memberIds.length) {
+        await conn.query(
+          'INSERT INTO lesson_students (lesson_id, member_id) VALUES ?',
+          [memberIds.map((id) => [lessonId, id])]
+        );
+      }
       await conn.commit();
       const [students] = await conn.query(
         `SELECT ls.member_id AS id, m.name FROM lesson_students ls
