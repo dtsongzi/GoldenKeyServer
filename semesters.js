@@ -97,6 +97,31 @@ function minOfTime(t) {
   return (h || 0) * 60 + (m || 0) + (s || 0) / 60;
 }
 
+// 批量删除课节前回滚课节台账：凡已打卡（normal/makeup）的学员，used_lessons/used_hours 各减回来。
+// 与 reset 路径口径一致，避免「课没了但课节已扣」的残留。conn 必须传入以复用调用方事务。
+// 仅回滚打卡过的（ck.type IN normal/makeup），取消类打卡本就没扣，无需回滚。
+export async function rollbackLessonHoursBatch(lessonIds, conn) {
+  if (!lessonIds || !lessonIds.length) return 0;
+  const [rows] = await conn.query(
+    `SELECT l.course_id, ls.member_id,
+            ROUND(TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600,2) AS hrs
+     FROM lessons l
+     JOIN lesson_checkins ck ON ck.lesson_id=l.id AND ck.type IN ('normal','makeup')
+     JOIN lesson_students ls ON ls.lesson_id=l.id
+     WHERE l.id IN (?) AND l.course_id IS NOT NULL`, [lessonIds]
+  );
+  for (const r of rows) {
+    await conn.query(
+      `UPDATE student_course_hours
+       SET used_lessons=GREATEST(used_lessons-1,0),
+           used_hours=GREATEST(ROUND(used_hours-?,2),0)
+       WHERE member_id=? AND course_id=?`,
+      [Number(r.hrs) || 0, r.member_id, r.course_id]
+    );
+  }
+  return rows.length;
+}
+
 // 台账视图：对外一律课节数；小时字段保留仅供教师总体时长统计
 async function hoursView(rows) {
   return rows.map((r) => {

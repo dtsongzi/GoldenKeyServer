@@ -3,7 +3,7 @@
 // 一节课 = 一位教师 + 一间教室 + 多位学生；学生名单存 lesson_students，学生预约/打卡/课时均基于此。
 // 旧 availability/bookings 表仅供遗留接口兼容，两端业务不再写入。
 import pool from './db.js';
-import { resolveSemesterSlot } from './semesters.js';
+import { resolveSemesterSlot, rollbackLessonHoursBatch } from './semesters.js';
 
 const STATUS = { normal: '正常', leave: '请假', suspended: '停课' };
 const WEEK_CN = ['日', '一', '二', '三', '四', '五', '六'];
@@ -42,7 +42,8 @@ async function studentsMap(ids) {
   return map;
 }
 
-async function setStudents(conn, lessonId, ids) {
+// 整批覆盖一节课的学生名单：server.js 与 lessons.js 共用同一实现，避免两处逻辑漂移。
+export async function setLessonStudents(conn, lessonId, ids) {
   await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
   const uniq = [...new Set((ids || []).map(Number).filter(Boolean))];
   if (uniq.length) {
@@ -50,6 +51,8 @@ async function setStudents(conn, lessonId, ids) {
       [uniq.map((id) => [lessonId, id])]);
   }
 }
+// 兼容本模块内部原有命名
+const setStudents = setLessonStudents;
 
 // ---------- 查询 ----------
 const SELECT_LESSON = `
@@ -192,9 +195,13 @@ export function mountLessons(app, { q, authenticate }) {
   const base = '/api/admin/lessons';
 
   // 管理员只读：网站端管理员只能查看教师课表，所有写操作必须由教师本人完成。
+  // 同时校验调用者确为教师：此前只挡 admin，student 角色 token 可绕过进入教师写接口。
   const teacherWriteOnly = (req, res, next) => {
     if (req.user && req.user.role === 'admin') {
       return res.status(403).json({ error: '管理员只能查看教师课表，不能代教师排课' });
+    }
+    if (!req.user || req.user.role !== 'teacher' || !req.user.teacherId) {
+      return res.status(403).json({ error: '仅教师本人可执行排课操作' });
     }
     next();
   };
@@ -420,7 +427,10 @@ export function mountLessons(app, { q, authenticate }) {
     try {
       await conn.beginTransaction();
       if (removeIds.length) {
+        // 删除前回滚已打卡课节台账，避免「课没了但课节已扣」
+        await rollbackLessonHoursBatch(removeIds, conn);
         await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [removeIds]);
+        await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [removeIds]);
         await conn.query('DELETE FROM lessons WHERE id IN (?)', [removeIds]);
       }
       for (const body of prepared) ids.push(await insertLesson(conn, body));
@@ -494,7 +504,9 @@ export function mountLessons(app, { q, authenticate }) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+      await rollbackLessonHoursBatch(ids, conn);
       await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
+      await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ids]);
       await conn.query('DELETE FROM lessons WHERE id IN (?)', [ids]);
       await conn.commit();
     } catch (e) { await conn.rollback(); throw e; }
@@ -590,7 +602,9 @@ export function mountLessons(app, { q, authenticate }) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+      await rollbackLessonHoursBatch([row.id], conn);
       await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [row.id]);
+      await conn.query('DELETE FROM lesson_checkins WHERE lesson_id=?', [row.id]);
       await conn.query('DELETE FROM lessons WHERE id=?', [row.id]);
       await conn.commit();
     } catch (e) { await conn.rollback(); throw e; }

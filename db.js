@@ -86,6 +86,7 @@ export async function ensureSchemaColumns() {
     ['student_course_hours', 'used_lessons', 'INT NOT NULL DEFAULT 0'],
     ['admin_users', 'is_initial', 'TINYINT NOT NULL DEFAULT 0'],
     ['admin_users', 'initial_password', 'VARCHAR(64) NULL'],
+    ['admin_users', 'status', "TINYINT NOT NULL DEFAULT 1 COMMENT '1启用 0停用'"],
   ];
   for (const [table, column, definition] of wanted) {
     try {

@@ -1,6 +1,7 @@
 // 教师管理（管理员）：教师档案 + 登录账号一体增删改查
 // 教师账号同时可登录商家端（role=teacher）和小程序端，这里统一维护。
 import pool from './db.js';
+import { hashPassword } from './auth.js';
 
 export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
   const base = '/api/admin/teachers';
@@ -90,7 +91,7 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
       const teacherId = r.insertId;
       await conn.query(
         "INSERT INTO admin_users (username, password, role, teacher_id) VALUES (?,?, 'teacher', ?)",
-        [username, password, teacherId]
+        [username, hashPassword(password), teacherId]
       );
       await conn.commit();
       res.json({ ok: true, id: teacherId });
@@ -162,7 +163,7 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
           // 原来没有账号：编辑时补一个
           await conn.query(
             "INSERT INTO admin_users (username, password, role, teacher_id) VALUES (?,?,'teacher',?)",
-            [username, str(b.password, 64), id]
+            [username, hashPassword(str(b.password, 64)), id]
           );
         }
       }
@@ -184,7 +185,7 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
     if (password.length < 6) return res.status(400).json({ error: '密码至少 6 位' });
     const [acc] = await q("SELECT id FROM admin_users WHERE teacher_id=? AND role='teacher' LIMIT 1", [id]);
     if (!acc) return res.status(404).json({ error: '该教师还没有登录账号' });
-    await q('UPDATE admin_users SET password=? WHERE id=?', [password, acc.id]);
+    await q('UPDATE admin_users SET password=? WHERE id=?', [hashPassword(password), acc.id]);
     res.json({ ok: true });
   });
 

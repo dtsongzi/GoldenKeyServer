@@ -559,6 +559,7 @@ CREATE TABLE IF NOT EXISTS admin_users (
   member_id INT NULL COMMENT '学员账号关联的会员ID',
   is_initial TINYINT NOT NULL DEFAULT 0 COMMENT '1当前密码仍为初始密码',
   initial_password VARCHAR(64) NULL COMMENT '初始密码（管理员页展示）',
+  status TINYINT NOT NULL DEFAULT 1 COMMENT '1启用 0停用',
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   KEY idx_admin_member (member_id)
 );
@@ -580,12 +581,33 @@ CREATE TABLE IF NOT EXISTS error_logs (
   KEY idx_logs_source_level (source, level),
   KEY idx_logs_created_source (created_at, source)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='前端/后端错误日志';
+
+-- 核心新表外键：集中补建（放在所有 CREATE TABLE 之后，避免引用尚未创建的表）。
+-- 全部 ON DELETE 采用 SET NULL / CASCADE 以配合业务里的软删除与事务删除流程。
+ALTER TABLE lessons
+  ADD CONSTRAINT fk_lesson_course FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE SET NULL,
+  ADD CONSTRAINT fk_lesson_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL,
+  ADD CONSTRAINT fk_lesson_room FOREIGN KEY (classroom_id) REFERENCES classrooms(id) ON DELETE SET NULL,
+  ADD CONSTRAINT fk_lesson_semester FOREIGN KEY (semester_id) REFERENCES semesters(id) ON DELETE SET NULL;
+ALTER TABLE lesson_students
+  ADD CONSTRAINT fk_ls_lesson FOREIGN KEY (lesson_id) REFERENCES lessons(id) ON DELETE CASCADE,
+  ADD CONSTRAINT fk_ls_member FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE;
+ALTER TABLE lesson_checkins
+  ADD CONSTRAINT fk_ck_lesson FOREIGN KEY (lesson_id) REFERENCES lessons(id) ON DELETE CASCADE;
+ALTER TABLE student_course_hours
+  ADD CONSTRAINT fk_sch_member FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE,
+  ADD CONSTRAINT fk_sch_course FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE CASCADE;
+ALTER TABLE admin_users
+  ADD CONSTRAINT fk_au_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL,
+  ADD CONSTRAINT fk_au_member FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL;
 SQL
 
   # 管理员账号（系统可登录的最低要求，不属于演示数据）
+  # P0 修复：初始密码以 scrypt 哈希入库，不再明文存储。用应用自带 auth.js 生成哈希，无新依赖。
   [[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(gen_pwd)"
+  ADMIN_HASH="$(node -e "import('./auth.js').then(m=>process.stdout.write(m.hashPassword(process.argv[1])))" "$ADMIN_PASSWORD")"
   mysql "${APP_CONN[@]}" "$DB_NAME" -e \
-    "INSERT INTO admin_users (username, password, role) VALUES ($(sql_quote "$ADMIN_USERNAME"), $(sql_quote "$ADMIN_PASSWORD"), 'admin')"
+    "INSERT INTO admin_users (username, password, role) VALUES ($(sql_quote "$ADMIN_USERNAME"), $(sql_quote "$ADMIN_HASH"), 'admin')"
 
   NEW_COUNT="$(mysql "${APP_CONN[@]}" -N -B -e \
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_TYPE='BASE TABLE'" 2>/dev/null || echo 0)"
