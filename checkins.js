@@ -62,16 +62,16 @@ async function listLessonsWithCheckin(req, { from, to, teacherId }) {
   return rows.map((r) => {
     const students = sm[r.id] || [];
     const inCurrentSemester = !!sem && r.semester_id != null && String(r.semester_id) === String(sem.id);
-    const canMark = inCurrentSemester && r.lesson_status === 'normal' && !r.checkin_id && students.length > 0;
+    // 未来课程不出现打卡/补打卡按钮；当天=打卡，过去=补打卡。
+    // 未指定学员也允许出现在按钮上：点击后由前端弹出多选学员，提交时一并写入名单。
+    const canMarkBase = inCurrentSemester && r.lesson_status === 'normal' && !r.checkin_id && r.slot_date <= today;
     return {
       ...r,
       checked: !!r.checkin_id,
-      // 只有带了学生信息的课次才能打卡：无学员则课时无从归属，打卡/补打卡均无意义
       hasStudents: students.length > 0,
       inCurrentSemester,
-      // 当天=打卡；非当天=补打卡。两者除展示和统计外规则完全一致。
-      canCheckin: canMark && r.slot_date === today,
-      canMakeup: canMark && r.slot_date !== today,
+      canCheckin: canMarkBase && r.slot_date === today,
+      canMakeup: canMarkBase && r.slot_date < today,
       checkinType: !r.checkin_id ? '' : (Number(r.is_makeup) ? 'makeup' : 'normal'),
       students,
     };
@@ -107,19 +107,36 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     if (!sem || l.semester_id == null || String(l.semester_id) !== String(sem.id)) {
       return res.status(400).json({ error: '只能打卡或补打卡当前学期的课程' });
     }
-    const isMakeup = l.slot_date !== todayStr();
+    const today = todayStr();
+    if (l.slot_date > today) return res.status(400).json({ error: '未来日期不能打卡' });
+    const isMakeup = l.slot_date !== today;
     if (l.lesson_status !== 'normal') return res.status(400).json({ error: '请假 / 停课的课程不能打卡' });
-    // 只有带学生信息的课次才能打卡：课时要按节归集到学员台账，没有学员则不允许打卡
+    // 未指定学员时，前端在打卡前弹出多选学员；这里把选中的名单随打卡一起写入。
     const [stu] = await pool.query('SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]);
-    if (!stu.length) return res.status(400).json({ error: '该节课没有学生信息，请先为学生排课后再打卡' });
+    const memberIds = Array.isArray(b.memberIds)
+      ? [...new Set(b.memberIds.map(Number).filter(Boolean))]
+      : [];
+    if (!stu.length && !memberIds.length)
+      return res.status(400).json({ error: '该节课没有学生信息，请先在弹窗中选择学员' });
 
     // 幂等：UNIQUE(lesson_id)，重复提交直接返回已打卡。
-    // 打卡记录 + 课时累加必须同一事务：否则中途失败会留下「已打卡但课时没计」，
+    // 名单写入 + 打卡记录 + 课时累加必须同一事务：否则中途失败会留下「已打卡但课时没计」，
     // 且因幂等唯一键存在，重试只会返回 already，课时永远补不上。
     const note = String(b.note || '').trim().slice(0, 255);
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+      // 仅当原本无学员时按提交名单写入，避免误覆盖已排好的名单
+      if (!stu.length && memberIds.length) {
+        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?)', [memberIds]);
+        if (mem.length !== memberIds.length) {
+          await conn.rollback();
+          return res.status(400).json({ error: '所选学员不存在' });
+        }
+        await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
+        await conn.query('INSERT INTO lesson_students (lesson_id, member_id) VALUES ?',
+          [memberIds.map((id) => [lessonId, id])]);
+      }
       const [r] = await conn.query(
         'INSERT INTO lesson_checkins (lesson_id, teacher_id, slot_date, note) VALUES (?,?,?,?)',
         [lessonId, l.teacher_id, l.slot_date, note || null]
