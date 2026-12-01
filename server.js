@@ -428,8 +428,9 @@ api.get('/api/admin/members', authenticate, requireRole('admin'), async (req, re
   const rows = await q(
     `SELECT m.id, m.name, m.gender, m.age, m.phone, m.avatar, m.remark, m.source, m.created_at,
             (SELECT au.username FROM admin_users au WHERE au.member_id=m.id AND au.role='student' LIMIT 1) AS username,
-            (SELECT COUNT(*) FROM bookings b WHERE b.member_id=m.id AND b.status!=3) AS booking_count,
-            (SELECT COUNT(*) FROM class_records r WHERE r.member_id=m.id AND r.status=1) AS record_count,
+            (SELECT COUNT(*) FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id WHERE ls.member_id=m.id) AS booking_count,
+            (SELECT COUNT(*) FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+             JOIN lesson_checkins ck ON ck.lesson_id=l.id WHERE ls.member_id=m.id) AS record_count,
             COALESCE((SELECT SUM(used_hours) FROM student_course_hours h WHERE h.member_id=m.id),0) AS done_hours,
             COALESCE((SELECT SUM(GREATEST(total_hours-used_hours,0)) FROM student_course_hours h WHERE h.member_id=m.id),0) AS upcoming_hours,
             COALESCE((SELECT SUM(total_hours) FROM student_course_hours h WHERE h.member_id=m.id),0) AS hours_total
@@ -437,21 +438,19 @@ api.get('/api/admin/members', authenticate, requireRole('admin'), async (req, re
   );
   res.json(rows);
 });
-// 教师：仅看自己学生（有预约/上课记录的）
+// 教师：仅看自己学生（归并到统一课表：lessons + lesson_students）
 api.get('/api/teacher/students', authenticate, requireRole('teacher'), async (req, res) => {
   const rows = await q(
     `SELECT DISTINCT m.id, m.name, m.phone, m.avatar, m.remark, m.created_at
      FROM members m
-     JOIN bookings b ON b.member_id=m.id AND b.teacher_id=? AND b.status!=3
-     UNION
-     SELECT DISTINCT m.id, m.name, m.phone, m.avatar, m.remark, m.created_at
-     FROM members m
-     JOIN class_records r ON r.member_id=m.id AND r.teacher_id=?
-     ORDER BY created_at DESC`,
-    [req.user.teacherId, req.user.teacherId]
+     JOIN lesson_students ls ON ls.member_id=m.id
+     JOIN lessons l ON l.id=ls.lesson_id
+     WHERE l.teacher_id=?
+     ORDER BY m.created_at DESC`,
+    [req.user.teacherId]
   );
-  // 统计：预约/上课记录仍是「节」，课时统一取台账（小时，仅本教师名下课程）。
-  // 三条聚合一次性 GROUP BY 取出，避免逐学生 3N 次往返（原 upcomings 查询的结果从未被使用，已移除）。
+  // 统计：排课/上课记录仍是「节」，课时统一取台账（小时，仅本教师名下课程）。
+  // 三条聚合一次性 GROUP BY 取出，避免逐学生 3N 次往返。
   const ids = rows.map((m) => m.id);
   let hourMap = new Map(), bkMap = new Map(), rcMap = new Map();
   if (ids.length) {
@@ -463,13 +462,16 @@ api.get('/api/teacher/students', authenticate, requireRole('teacher'), async (re
         [ids, req.user.teacherId]
       ),
       q(
-        `SELECT member_id, COUNT(*) c FROM bookings
-         WHERE member_id IN (?) AND teacher_id=? AND status!=3 GROUP BY member_id`,
+        `SELECT ls.member_id, COUNT(*) c FROM lesson_students ls
+         JOIN lessons l ON l.id=ls.lesson_id
+         WHERE ls.member_id IN (?) AND l.teacher_id=? GROUP BY ls.member_id`,
         [ids, req.user.teacherId]
       ),
       q(
-        `SELECT member_id, COUNT(*) c FROM class_records
-         WHERE member_id IN (?) AND teacher_id=? AND status=1 GROUP BY member_id`,
+        `SELECT ls.member_id, COUNT(*) c FROM lesson_students ls
+         JOIN lessons l ON l.id=ls.lesson_id
+         JOIN lesson_checkins ck ON ck.lesson_id=l.id
+         WHERE ls.member_id IN (?) AND l.teacher_id=? GROUP BY ls.member_id`,
         [ids, req.user.teacherId]
       ),
     ]);
@@ -489,39 +491,47 @@ api.get('/api/teacher/students', authenticate, requireRole('teacher'), async (re
   res.json(rows);
 });
 
-// 学生明细：课程列表 + 预约次数 + 已完成课时 + 出勤 + 按日分布
+// 学生明细：课程列表 + 排课次数 + 上课/缺勤统计 + 按日分布
+// 统一数据源：lessons + lesson_students + lesson_checkins（与打卡、上课记录、课时台账一致）。
 async function studentDetail(memberId, user) {
   let scopeSql = '', scopeP = [];
   if (user.role === 'teacher') {
-    scopeSql = 'AND b.teacher_id=?';
+    scopeSql = 'AND l.teacher_id=?';
     scopeP = [user.teacherId];
   }
   const courses = await q(
     `SELECT c.id, c.title, c.category,
-            COUNT(DISTINCT b.id) AS bookings,
-            COUNT(DISTINCT r.id) AS completed,
-            COALESCE(SUM(TIME_TO_SEC(TIMEDIFF(r.end_time,r.start_time))/3600),0) AS completed_hours
-     FROM bookings b JOIN courses c ON b.course_id=c.id
-     LEFT JOIN class_records r ON r.member_id=b.member_id AND r.course_id=b.course_id AND r.status=1
-     WHERE b.member_id=? ${scopeSql}
+            COUNT(DISTINCT l.id) AS bookings,
+            COUNT(DISTINCT CASE WHEN ck.id IS NOT NULL THEN l.id END) AS completed,
+            COALESCE(SUM(CASE WHEN ck.id IS NOT NULL
+              THEN TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600 ELSE 0 END),0) AS completed_hours
+     FROM lesson_students ls
+     JOIN lessons l ON l.id=ls.lesson_id
+     JOIN courses c ON c.id=l.course_id
+     LEFT JOIN lesson_checkins ck ON ck.lesson_id=l.id
+     WHERE ls.member_id=? ${scopeSql}
      GROUP BY c.id, c.title, c.category
-     ORDER BY completed DESC`,
+     ORDER BY completed DESC, bookings DESC`,
     [memberId, ...scopeP]
   );
   const [agg] = await q(
-    `SELECT COUNT(DISTINCT b.id) AS booking_count,
-            COUNT(DISTINCT r.id) AS record_count,
-            COALESCE(SUM(TIME_TO_SEC(TIMEDIFF(r.end_time,r.start_time))/3600),0) AS completed_hours,
-            SUM(CASE WHEN r.status=0 THEN 1 ELSE 0 END) AS absent
-     FROM bookings b
-     LEFT JOIN class_records r ON r.member_id=b.member_id AND r.course_id=b.course_id
-     WHERE b.member_id=? ${scopeSql}`,
+    `SELECT COUNT(DISTINCT l.id) AS booking_count,
+            COUNT(DISTINCT CASE WHEN ck.id IS NOT NULL THEN l.id END) AS record_count,
+            COALESCE(SUM(CASE WHEN ck.id IS NOT NULL
+              THEN TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600 ELSE 0 END),0) AS completed_hours,
+            COUNT(DISTINCT CASE WHEN ck.id IS NULL AND l.slot_date < CURDATE()
+              AND l.lesson_status='normal' THEN l.id END) AS absent
+     FROM lesson_students ls
+     JOIN lessons l ON l.id=ls.lesson_id
+     LEFT JOIN lesson_checkins ck ON ck.lesson_id=l.id
+     WHERE ls.member_id=? ${scopeSql}`,
     [memberId, ...scopeP]
   );
   const dist = await q(
-    `SELECT class_date AS date, COUNT(*) AS count FROM class_records r
-     JOIN bookings b ON b.member_id=r.member_id AND b.course_id=r.course_id
-     WHERE r.member_id=? ${scopeSql} GROUP BY class_date ORDER BY class_date`,
+    `SELECT l.slot_date AS date, COUNT(*) AS count FROM lesson_students ls
+     JOIN lessons l ON l.id=ls.lesson_id
+     JOIN lesson_checkins ck ON ck.lesson_id=l.id
+     WHERE ls.member_id=? ${scopeSql} GROUP BY l.slot_date ORDER BY l.slot_date`,
     [memberId, ...scopeP]
   );
   return { courses, agg: agg || {}, distribution: dist };
@@ -532,7 +542,8 @@ api.get('/api/admin/members/:id/detail', authenticate, requireRole('admin'), asy
 api.get('/api/teacher/students/:id/detail', authenticate, requireRole('teacher'), async (req, res) => {
   // 校验该学生确属该教师
   const [chk] = await q(
-    'SELECT 1 FROM bookings WHERE member_id=? AND teacher_id=? LIMIT 1',
+    `SELECT 1 FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+     WHERE ls.member_id=? AND l.teacher_id=? LIMIT 1`,
     [req.params.id, req.user.teacherId]
   );
   if (!chk) return res.status(403).json({ error: '无权限' });
@@ -540,16 +551,27 @@ api.get('/api/teacher/students/:id/detail', authenticate, requireRole('teacher')
 });
 
 // ================= 上课记录 =================
+// 统一数据源：打卡成功即「已上课」。一节课可能有多个学员，按学员拆成多条记录。
 function recordsQuery(user, filters = {}) {
-  let sql = `SELECT r.*, m.name AS member_name, c.title AS course_title, t.name AS teacher_name
-     FROM class_records r LEFT JOIN members m ON r.member_id=m.id
-     LEFT JOIN courses c ON r.course_id=c.id LEFT JOIN teachers t ON r.teacher_id=t.id WHERE 1=1`;
+  let sql = `SELECT CONCAT(ck.id, '-', ls.member_id) AS record_key,
+     ck.id AS checkin_id, l.slot_date AS class_date, l.start_time, l.end_time,
+     ls.member_id, m.name AS member_name, l.course_id, c.title AS course_title,
+     l.teacher_id, t.name AS teacher_name, 1 AS status,
+     CASE WHEN DATE(ck.checked_at) <> l.slot_date THEN 'makeup' ELSE 'normal' END AS checkin_type,
+     ck.checked_at, ck.note, l.semester_id, l.lesson_status
+     FROM lesson_checkins ck
+     JOIN lessons l ON l.id=ck.lesson_id
+     JOIN lesson_students ls ON ls.lesson_id=l.id
+     LEFT JOIN members m ON m.id=ls.member_id
+     LEFT JOIN courses c ON c.id=l.course_id
+     LEFT JOIN teachers t ON t.id=l.teacher_id
+     WHERE 1=1`;
   const p = [];
-  if (user.role === 'teacher') { sql += ' AND r.teacher_id=?'; p.push(user.teacherId); }
-  if (filters.courseId) { sql += ' AND r.course_id=?'; p.push(filters.courseId); }
-  if (filters.memberId) { sql += ' AND r.member_id=?'; p.push(filters.memberId); }
-  if (filters.teacherId && user.role === 'admin') { sql += ' AND r.teacher_id=?'; p.push(filters.teacherId); }
-  sql += ' ORDER BY r.class_date DESC';
+  if (user.role === 'teacher') { sql += ' AND l.teacher_id=?'; p.push(user.teacherId); }
+  if (filters.courseId) { sql += ' AND l.course_id=?'; p.push(filters.courseId); }
+  if (filters.memberId) { sql += ' AND ls.member_id=?'; p.push(filters.memberId); }
+  if (filters.teacherId && user.role === 'admin') { sql += ' AND l.teacher_id=?'; p.push(filters.teacherId); }
+  sql += ' ORDER BY l.slot_date DESC, l.start_time DESC, ck.id DESC';
   return { sql, p };
 }
 api.get('/api/admin/records', authenticate, requireRole('admin'), async (req, res) => {
