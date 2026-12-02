@@ -237,8 +237,17 @@ export function mountLessons(app, { q, authenticate }) {
     try {
       await conn.beginTransaction();
       if (cleanIds.length) {
-        await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [cleanIds]);
-        await conn.query('DELETE FROM lessons WHERE id IN (?)', [cleanIds]);
+        // ids 由客户端提供：先按归属过滤，避免越权删除他人课次；删课次同时回滚已扣课时。
+        const [own] = await conn.query(
+          'SELECT id FROM lessons WHERE id IN (?) AND teacher_id=?', [cleanIds, req.user.teacherId]
+        );
+        const ownedIds = own.map((x) => x.id);
+        if (ownedIds.length) {
+          await rollbackLessonHoursBatch(ownedIds, conn);
+          await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ownedIds]);
+          await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ownedIds]);
+          await conn.query('DELETE FROM lessons WHERE id IN (?)', [ownedIds]);
+        }
       }
       for (const l of lessons) {
         const id = Number(l.id);
@@ -427,11 +436,18 @@ export function mountLessons(app, { q, authenticate }) {
     try {
       await conn.beginTransaction();
       if (removeIds.length) {
+        // removeIds 来自客户端，先过滤本人课次，否则可越权删除他人名单/打卡/课时
+        const [own] = await conn.query(
+          'SELECT id FROM lessons WHERE id IN (?) AND teacher_id=?', [removeIds, req.user.teacherId]
+        );
+        const ownedIds = own.map((x) => x.id);
         // 删除前回滚已打卡课次台账，避免「课没了但课次已扣」
-        await rollbackLessonHoursBatch(removeIds, conn);
-        await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [removeIds]);
-        await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [removeIds]);
-        await conn.query('DELETE FROM lessons WHERE id IN (?)', [removeIds]);
+        if (ownedIds.length) {
+          await rollbackLessonHoursBatch(ownedIds, conn);
+          await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ownedIds]);
+          await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ownedIds]);
+          await conn.query('DELETE FROM lessons WHERE id IN (?)', [ownedIds]);
+        }
       }
       for (const body of prepared) ids.push(await insertLesson(conn, body));
       await conn.commit();

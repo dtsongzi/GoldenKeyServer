@@ -74,7 +74,9 @@ export async function adjustUsedHoursByLesson(lessonId, direction, conn = null) 
   const l = rows[0];
   if (!l.course_id) return 0; // 没有归属课程，无法归集台账
   const hours = round2((minOfTime(l.end_time) - minOfTime(l.start_time)) / 60);
-  const [stu] = await run('SELECT member_id FROM lesson_students WHERE lesson_id=? AND status IN (1,2)', [lessonId]);
+  // 与打卡写入口径统一：只有已确认（status=2）的学员才扣课次。
+  // 之前用 IN (1,2) 会把「预约中」的学员也算进课次消耗，导致未确认就扣课。
+  const [stu] = await run('SELECT member_id FROM lesson_students WHERE lesson_id=? AND status=2', [lessonId]);
   const members = stu.map((r) => r.member_id).filter(Boolean);
   if (!members.length) return 0;
   const deltaLesson = direction >= 0 ? 1 : -1;

@@ -83,8 +83,17 @@ const q = async (sql, params = []) => {
 // token 签名密钥：AUTH_SECRET（标准名，与部署脚本/CI 一致）优先，兼容旧的 JWT_SECRET；
 // 两者都没有时用开发默认值（默认值保留以兼容既有 token）
 const SECRET = process.env.AUTH_SECRET || process.env.JWT_SECRET || 'goldenkey-dev-secret';
+// 登录态有效期 30 天；之前 token 永不过期，改密/停用后旧 token 仍可长期使用。
+const TOKEN_TTL = 30 * 24 * 60 * 60 * 1000;
+// 密码指纹：scrypt 哈希的盐+摘要前缀，改密必然变化，用于让改密前的旧 token 立即失效。
+function passwordFingerprint(stored) {
+  return String(stored || '').slice(0, 48);
+}
 function signToken(payload) {
-  const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const body = { ...payload };
+  // 已带 exp 的短期票据（微信绑定 10 分钟）保持原值；普通登录态统一 30 天
+  if (body.exp == null) body.exp = Date.now() + TOKEN_TTL;
+  const data = Buffer.from(JSON.stringify(body)).toString('base64url');
   const sig = crypto.createHmac('sha256', SECRET).update(data).digest('base64url');
   return data + '.' + sig;
 }
@@ -93,7 +102,12 @@ function verifyToken(token) {
   const [data, sig] = token.split('.');
   const expected = crypto.createHmac('sha256', SECRET).update(data).digest('base64url');
   if (sig !== expected) return null;
-  try { return JSON.parse(Buffer.from(data, 'base64url').toString()); } catch { return null; }
+  try {
+    const p = JSON.parse(Buffer.from(data, 'base64url').toString());
+    // 旧 token 没有 exp，视为已失效（需重新登录）；新签发的才有 exp 和密码指纹。
+    if (p.exp == null || Date.now() > Number(p.exp)) return null;
+    return p;
+  } catch { return null; }
 }
 
 // ---------------- 鉴权中间件 ----------------
@@ -120,6 +134,14 @@ async function authenticate(req, res, next) {
       // status 字段缺失或为 0 都视为停用（新库默认 1；旧库经 ensureSchemaColumns 补齐）
       if (!a || Number(a.status) === 0) {
         return res.status(403).json({ error: '管理员账号已停用，请联系管理员' });
+      }
+    }
+    // 改密 / 重置密码后旧 token 立即失效：签发时带密码指纹，与库中当前哈希比对。
+    // 微信免注册登录（uid=0）不经 admin_users，无指纹则跳过。
+    if (user.uid && user.pwdFp) {
+      const [acc] = await q('SELECT password FROM admin_users WHERE id=?', [user.uid]);
+      if (!acc || passwordFingerprint(acc.password) !== user.pwdFp) {
+        return res.status(403).json({ error: '密码已变更，请重新登录' });
       }
     }
   } catch (e) {
@@ -398,7 +420,10 @@ api.post('/api/admin/login', async (req, res) => {
   // 旧明文密码在首次成功登录后自动升级为哈希，全程无需数据迁移
   const upgraded = upgradePassword(password, u.password);
   if (upgraded) await q('UPDATE admin_users SET password=? WHERE id=?', [upgraded, u.id]);
-  const token = signToken({ uid: u.id, username: u.username, role: u.role, teacherId: u.teacher_id || null });
+  const token = signToken({
+    uid: u.id, username: u.username, role: u.role, teacherId: u.teacher_id || null,
+    pwdFp: passwordFingerprint(upgraded || u.password),
+  });
   res.json({ ok: true, token, role: u.role, username: u.username, teacherId: u.teacher_id || null });
 });
 
@@ -1330,7 +1355,10 @@ api.post('/api/app/login', async (req, res) => {
 
   // 管理员：小程序里可代任意教师排课（教师侧页面顶部可切换教师）
   if (role === 'admin') {
-    const token = signToken({ uid: u.id, username: u.username, role: 'admin', teacherId: null, memberId: null });
+    const token = signToken({
+      uid: u.id, username: u.username, role: 'admin', teacherId: null, memberId: null,
+      pwdFp: passwordFingerprint(upgraded || u.password),
+    });
     return res.json({ ok: true, token, role, username: u.username, name: '管理员' });
   }
 
@@ -1352,6 +1380,7 @@ api.post('/api/app/login', async (req, res) => {
     uid: u.id, username: u.username, role,
     teacherId: role === 'teacher' ? u.teacher_id : null,
     memberId: role === 'student' ? u.member_id : null,
+    pwdFp: passwordFingerprint(upgraded || u.password),
   });
   res.json({ ok: true, token, role, username: u.username, ...profile });
 });
@@ -2085,16 +2114,24 @@ async function deleteTeacherSlots(req, res) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    // 先过滤出本人课次：只有 DELETE lessons 带了 teacher_id，级联的名单/打卡/课时回滚若用原始 ids，
+    // 传入他人课次 id 时会出现「课没删掉但名单/打卡/课时被清空」的越权破坏。
+    const [own] = await conn.query('SELECT id FROM lessons WHERE id IN (?) AND teacher_id=?', [ids, tid]);
+    const ownIds = own.map((x) => x.id);
+    if (!ownIds.length) {
+      await conn.commit();
+      return res.json({ ok: true, deleted: 0, canceled: 0 });
+    }
     const [booked] = await conn.query(
       `SELECT ls.member_id, l.id AS lesson_id, l.slot_date, l.start_time
        FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
-       WHERE l.id IN (?) AND l.teacher_id=?`,
-      [ids, tid]
+       WHERE l.id IN (?)`,
+      [ownIds]
     );
-    await rollbackLessonHoursBatch(ids, conn);
-    await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
-    await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ids]);
-    const [r] = await conn.query('DELETE FROM lessons WHERE id IN (?) AND teacher_id=?', [ids, tid]);
+    await rollbackLessonHoursBatch(ownIds, conn);
+    await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ownIds]);
+    await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ownIds]);
+    const [r] = await conn.query('DELETE FROM lessons WHERE id IN (?)', [ownIds]);
     if (booked.length) {
       const msgRows = booked.map((b) => [
         b.member_id, 'booking_cancel', '课程安排已调整',
@@ -2113,18 +2150,6 @@ async function deleteTeacherSlots(req, res) {
 }
 api.delete('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, deleteTeacherSlots);
 api.post('/api/app/teacher/slots/delete', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, deleteTeacherSlots);
-
-// 单个连接的「指定学生」逻辑（与 /api/app/teacher/assign 等价），供批量保存复用。
-async function assignSlotInConn(conn, tid, memberId, courseId, slotDate, st, en) {
-  const stHms = hhmmss(typeof st === 'number' ? st : minOf(st));
-  const [lessons] = await conn.query(
-    'SELECT id FROM lessons WHERE teacher_id=? AND slot_date=? AND start_time=? FOR UPDATE',
-    [tid, slotDate, stHms]
-  );
-  if (!lessons.length) return false;
-  await setLessonStudents(conn, lessons[0].id, [memberId]);
-  return true;
-}
 
 // 一键重置：删除该教师某一学期（或任意日期范围）内的全部可约时段，
 // 已预约时段同样删除并取消预约、通知学员。重置本身即已保存，客户端会清空本地改动。
@@ -2245,10 +2270,16 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
       }
     }
 
-    // 1) 删除标记
+    // 1) 删除标记：客户端传来的 id 必须先按 teacher_id 过滤，否则可越权清空他人课次的名单/打卡/课时。
     if (removes.length) {
-      await removeLessons(removes);
-      deleted = removes.length;
+      const [ownRemoves] = await conn.query(
+        'SELECT id FROM lessons WHERE id IN (?) AND teacher_id=?', [removes, tid]
+      );
+      const owned = ownRemoves.map((x) => x.id);
+      if (owned.length) {
+        await removeLessons(owned);
+        deleted = owned.length;
+      }
     }
 
     // 2) 一次取出涉及日期的已有课程
