@@ -409,17 +409,26 @@ function validLessonCount(v, label = '总课次数') {
   if (!Number.isInteger(n) || n < 0) return { ok: false, error: `${label}必须为非负整数` };
   return { ok: true, value: n };
 }
+// 课程总时长由「单次时长 × 默认总课次数」自动算出，不接受前端手填
+function courseHoursOf(durationMin, lessons) {
+  const mins = Number(durationMin) > 0 ? Number(durationMin) : 60;
+  return Math.round(mins * (Number(lessons) || 0) / 60 * 100) / 100;
+}
+function courseDurationOf(v) {
+  return Number(v) > 0 ? Number(v) : 60;
+}
 
 // 管理员：新建
 api.post('/api/admin/courses', authenticate, requireRole('admin'), async (req, res) => {
-  const { title, category, description, cover_image, price, duration_min, total_lessons, hours, teacher_id, status, sort } = req.body;
+  const { title, category, description, cover_image, price, duration_min, total_lessons, teacher_id, status, sort } = req.body;
   const lc = validLessonCount(total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const duration = courseDurationOf(duration_min);
   const r = await q(
     `INSERT INTO courses (title,category,description,cover_image,price,duration_min,total_lessons,hours,teacher_id,status,sort)
      VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-    [title, category, description, cover_image, price || 0, duration_min || 60,
-     lc.value, hours || 0, teacher_id || null, status ?? 1, sort || 0]
+    [title, category, description, cover_image, price || 0, duration,
+     lc.value, courseHoursOf(duration, lc.value), teacher_id || null, status ?? 1, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
 });
@@ -428,10 +437,11 @@ api.put('/api/admin/courses/:id', authenticate, requireRole('admin'), async (req
   const b = req.body;
   const lc = validLessonCount(b.total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const duration = courseDurationOf(b.duration_min);
   await q(
     `UPDATE courses SET title=?,category=?,description=?,cover_image=?,price=?,duration_min=?,total_lessons=?,hours=?,teacher_id=?,status=?,sort=? WHERE id=?`,
-    [b.title, b.category, b.description, b.cover_image, b.price, b.duration_min,
-     lc.value, b.hours || 0, b.teacher_id, b.status, b.sort, req.params.id]
+    [b.title, b.category, b.description, b.cover_image, b.price, duration,
+     lc.value, courseHoursOf(duration, lc.value), b.teacher_id, b.status, b.sort, req.params.id]
   );
   res.json({ ok: true });
 });
@@ -458,14 +468,15 @@ api.get('/api/teacher/courses', authenticate, requireRole('teacher'), async (req
 });
 // 教师：提交新课申请（status=2 待审核）
 api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (req, res) => {
-  const { title, category, description, cover_image, price, duration_min, total_lessons, hours, sort } = req.body;
+  const { title, category, description, cover_image, price, duration_min, total_lessons, sort } = req.body;
   const lc = validLessonCount(total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const duration = courseDurationOf(duration_min);
   const r = await q(
     `INSERT INTO courses (title,category,description,cover_image,price,duration_min,total_lessons,hours,teacher_id,status,sort)
      VALUES (?,?,?,?,?,?,?,?,?,2,?)`,
-    [title, category, description, cover_image, price || 0, duration_min || 60,
-     lc.value, hours || 0, req.user.teacherId, sort || 0]
+    [title, category, description, cover_image, price || 0, duration,
+     lc.value, courseHoursOf(duration, lc.value), req.user.teacherId, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
 });
