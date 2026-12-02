@@ -322,16 +322,30 @@ export function mountCheckins(api, { authenticate, requireRole }) {
       // 按学员维度：已确认(2)与预约中(1)都算该学员的一节课；打卡状态取本节课的处理结果
       [...(r.students || []), ...(r.pendingStudents || [])].forEach((s) => {
         if (!s || !s.id) return;
-        if (!byStudent[s.id]) byStudent[s.id] = { memberId: s.id, name: s.name, ...emptyCount() };
+        if (!byStudent[s.id]) byStudent[s.id] = { memberId: s.id, name: s.name, ...emptyCount(), courses: {} };
         const st = byStudent[s.id];
         st.total += 1;
         if (r.checked) { st.checked += 1; st[key] += 1; }
+        // 按学员 × 课程维度：同一学员在各门课程上的课次与打卡明细
+        const courseKey = r.course_id ? `id:${r.course_id}` : `title:${r.title || ''}`;
+        if (!st.courses[courseKey]) st.courses[courseKey] = {
+          courseId: r.course_id || null, title: r.title || '未命名课程', ...emptyCount(),
+        };
+        const cs = st.courses[courseKey];
+        cs.total += 1;
+        if (r.checked) { cs.checked += 1; cs[key] += 1; }
       });
     });
     summary.unchecked = summary.total - summary.checked;
     summary.rate = summary.total ? Math.round(summary.checked * 100 / summary.total) : 0;
+    const withRate = (s) => ({ ...s, unchecked: s.total - s.checked, rate: s.total ? Math.round(s.checked * 100 / s.total) : 0 });
     const students = Object.values(byStudent)
-      .map((s) => ({ ...s, unchecked: s.total - s.checked, rate: s.total ? Math.round(s.checked * 100 / s.total) : 0 }))
+      .map((s) => ({
+        ...withRate(s),
+        courses: Object.values(s.courses)
+          .map(withRate)
+          .sort((a, b) => b.total - a.total || String(a.title).localeCompare(String(b.title), 'zh')),
+      }))
       .sort((a, b) => b.total - a.total || String(a.name).localeCompare(String(b.name), 'zh'));
     const detailDate = dateOk(req.query.date) ? req.query.date : '';
     const details = rows
