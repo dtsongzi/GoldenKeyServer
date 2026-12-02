@@ -1234,6 +1234,10 @@ function hhmmss(min) {
 function hhmm(t) { return String(t || '').slice(0, 5); }
 function overlaps(aS, aE, bS, bE) { return aS < bE && bS < aE; }
 
+// 课次时长下限：课程时长由 courses.duration_min 自定义（网页端允许 15~240 分钟），
+// 服务端不再强制 30 分钟下限，只要求结束晚于开始即可，避免 20 分钟等自定义课次被误判为非法。
+const MIN_LESSON_LEN = 1;
+
 // ============ 统一课表数据源：lessons + lesson_students（网页端 / 小程序端共用）============
 // 2026-12 起两端课表统一以 lessons 为唯一数据源，学生名单存 lesson_students。
 // 旧 availability / bookings 表保留 DDL 兼容其它报表，但课表与预约读写不再使用。
@@ -2022,7 +2026,7 @@ api.post('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin')
   try {
     await conn.beginTransaction();
     for (const [st, en] of wanted) {
-      if (en <= st || en - st < 30 || st < 6 * 60 || en > 24 * 60) { skipped++; continue; }
+      if (en <= st || en - st < MIN_LESSON_LEN || st < 6 * 60 || en > 24 * 60) { skipped++; continue; }
       if (fresh.some(([bs, be]) => overlaps(st, en, bs, be))) { skipped++; continue; }
 
       // 与新区间重叠的旧课程（含已有学生）→ 替换并通知
@@ -2272,7 +2276,7 @@ api.post('/api/app/teacher/slots/batch-save', authenticate, requireRole('teacher
       const rawSlots = Array.isArray(it.slots) ? it.slots : [];
       for (const r of rawSlots) {
         const st = minOf(r && r.start), en = minOf(r && r.end);
-        if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st || en - st < 30 || st < 6 * 60 || en > 24 * 60) {
+        if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st || en - st < MIN_LESSON_LEN || st < 6 * 60 || en > 24 * 60) {
           skipped++; continue;
         }
         if (fresh.some(([bs, be]) => overlaps(st, en, bs, be))) { skipped++; continue; }
@@ -2352,7 +2356,7 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     // 空串会被 minOf 解析成 0 从而 en<=st 报 400。仅当 end 确实为空时按 1 小时补出结束时间，
     // 避免整学期保存被一条老数据卡死；非空的非法值（如 00:00）仍然如实报错，不掩盖脏数据。
     if (!String(endV == null ? '' : endV).trim() && Number.isFinite(st)) en = st + 60;
-    if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st || en - st < 30 || st < 6 * 60 || en > 24 * 60)
+    if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st || en - st < MIN_LESSON_LEN || st < 6 * 60 || en > 24 * 60)
       return res.status(400).json({ error: `课表时段不合法（第${i + 1}条 ${date} ${startV || ''}-${endV == null || endV === '' ? '空' : endV}）` });
     const studentsRaw = s.student_ids ?? s.students ?? s.studentIds;
     const students = Array.isArray(studentsRaw) ? studentsRaw : (s.studentId ? [s.studentId] : null);
