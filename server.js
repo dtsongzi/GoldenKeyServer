@@ -2338,6 +2338,7 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     const studentsRaw = s.student_ids ?? s.students ?? s.studentIds;
     const students = Array.isArray(studentsRaw) ? studentsRaw : (s.studentId ? [s.studentId] : null);
     normalized.push({
+      id: Number(s.id) || 0,   // 已创建课次带原 id：改时间时据此原地更新，而不是删旧建新
       date, st, en, cid, roomId: Number(val(s, 'classroom_id', 'classroomId')) || 0,
       studentId: Number(s.studentId) || 0,
       students, title: s.title || null, remark: s.remark || null,
@@ -2361,6 +2362,7 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
       [tid, from, to]
     );
     const byKey = new Map(existing.map((r) => [`${r.slot_date}|${hhmm(r.start_time)}`, r]));
+    const byId = new Map(existing.map((r) => [String(r.id), r]));
     const kept = new Set();
     let skipped = 0;
 
@@ -2379,15 +2381,18 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     let created = 0, updated = 0, assignFail = 0;
     for (const s of deduped) {
       const key = `${s.date}|${hhmmss(s.st).slice(0, 5)}`;
-      const old = byKey.get(key);
+      // 已创建课次（带本教师的有效 id）优先按 id 复用：改时间/移动后 date|start 变了，
+      // 若仍按 key 匹配会被当成"删旧建新"，丢掉原课次的打卡记录与学生名单（网页端是原地 updateLesson）。
+      const byIdHit = s.id && !kept.has(s.id) ? byId.get(String(s.id)) : null;
+      const old = byIdHit || byKey.get(key);
       const st = hhmmss(s.st), en = hhmmss(s.en);
       let lessonId;
       if (old) {
         lessonId = old.id; kept.add(old.id); updated++;
         await conn.query(
-          `UPDATE lessons SET course_id=?, title=?, classroom_id=?, start_time=?, end_time=?, semester_id=?, lesson_status=?
+          `UPDATE lessons SET slot_date=?, course_id=?, title=?, classroom_id=?, start_time=?, end_time=?, semester_id=?, lesson_status=?
            WHERE id=?`,
-          [s.cid || null, s.title || null, s.roomId || null, st, en, semesterId || null, s.status || 'normal', old.id]
+          [s.date, s.cid || null, s.title || null, s.roomId || null, st, en, semesterId || null, s.status || 'normal', old.id]
         );
       } else {
         const [r] = await conn.query(
