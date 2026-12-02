@@ -517,6 +517,27 @@ api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (re
   );
   res.json({ ok: true, id: r.insertId });
 });
+// 教师：修改本人课程的全部基本信息；status / sort / teacher_id / price 属管理字段，不在此接口写入。
+// 网站与小程序共用此接口；课程归属按 token 身份强校验，教师不能删除课程（无对应删除路由）。
+api.put('/api/teacher/courses/:id', authenticate, requireRole('teacher'), async (req, res) => {
+  const [course] = await q('SELECT teacher_id FROM courses WHERE id=?', [req.params.id]);
+  if (!course) return res.status(404).json({ error: '课程不存在' });
+  if (Number(course.teacher_id) !== Number(req.user.teacherId))
+    return res.status(403).json({ error: '只能修改本人名下课程' });
+  const b = req.body || {};
+  const title = String(b.title ?? '').trim();
+  if (!title) return res.status(400).json({ error: '课程名称不能为空' });
+  const lc = validLessonCount(b.total_lessons);
+  if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const duration = courseDurationOf(b.duration_min);
+  // 缺省值显式转空串，避免字段未提交时被写成 NULL（两端表单都会全量提交）
+  await q(
+    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,duration_min=?,total_lessons=?,hours=? WHERE id=?`,
+    [title, String(b.category ?? ''), String(b.description ?? ''), String(b.cover_image ?? ''), duration,
+     lc.value, courseHoursOf(duration, lc.value), req.params.id]
+  );
+  res.json({ ok: true });
+});
 
 // 课程明细：在读学员 + 已上课次（管理员 & 本人教师可看）；课次分布统一在上课记录页
 async function courseDetail(courseId, user) {
@@ -1943,7 +1964,7 @@ api.get('/api/app/teacher/courses', authenticate, requireRole('teacher', 'admin'
   const tid = await teacherScope(req, req.query.teacherId);
   if (!tid) return res.json([]);
   const rows = await q(
-    `SELECT c.id,c.title,c.category,c.description,c.cover_image,c.duration_min,c.teacher_id,
+    `SELECT c.id,c.title,c.category,c.description,c.cover_image,c.duration_min,c.total_lessons,c.hours,c.status,c.teacher_id,
             t.name AS teacher_name,
             (SELECT COUNT(*) FROM lessons l WHERE l.course_id=c.id AND l.lesson_status='normal' AND l.slot_date>=CURDATE()) AS open_slots,
             (SELECT COUNT(*) FROM lessons l JOIN lesson_students ls ON ls.lesson_id=l.id WHERE l.course_id=c.id AND l.slot_date>=CURDATE()) AS upcoming
