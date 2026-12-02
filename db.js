@@ -77,6 +77,10 @@ export async function ensureSchemaColumns() {
   const wanted = [
     ['courses', 'cover_image', "LONGTEXT COMMENT '课程封面 base64'"],
     ['courses', 'total_lessons', "INT NOT NULL DEFAULT 0 COMMENT '默认总课次数'"],
+    // 教师资料：头像/照片是 base64 data URL，履历可能很长，老库缺列时惰性补齐
+    ['teachers', 'resume', 'LONGTEXT NULL'],
+    ['teachers', 'photos', 'LONGTEXT NULL'],
+    ['teachers', 'avatar', 'LONGTEXT NULL'],
     ['members', 'status', "TINYINT NOT NULL DEFAULT 1 COMMENT '1正常 0封禁 2已删除'"],
     ['lesson_students', 'status', "TINYINT NOT NULL DEFAULT 2 COMMENT '1预约中 2已确认 3已取消'"],
     ['lesson_students', 'requested_at', 'DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP'],
@@ -107,6 +111,8 @@ export async function ensureSchemaColumns() {
   // 装不下 base64 封面），只补「缺失字段」不够，这里按目标类型纠正。
   const retype = [
     ['courses', 'cover_image', 'longtext', "LONGTEXT NULL COMMENT '课程封面 base64'"],
+    ['teachers', 'avatar', 'longtext', 'LONGTEXT NULL'],
+    ['teachers', 'photos', 'longtext', 'LONGTEXT NULL'],
   ];
   for (const [table, column, expectedType, definition] of retype) {
     try {

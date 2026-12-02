@@ -108,7 +108,7 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
   api.put(`${base}/:id`, ...only, async (req, res) => {
     const id = Number(req.params.id);
     const b = req.body || {};
-    const [t] = await q('SELECT id, resume, photos FROM teachers WHERE id=?', [id]);
+    const [t] = await q('SELECT id, resume, photos, avatar FROM teachers WHERE id=?', [id]);
     if (!t) return res.status(404).json({ error: '教师不存在' });
 
     const name = str(b.name, 50);
@@ -128,7 +128,7 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
           str(b.bio, 2000) || null,
           b.resume === undefined ? (t.resume || null) : (resumeOf(b.resume) || null),
           b.photos === undefined ? (t.photos || null) : (photosOf(b.photos) || null),
-          avatarOf(b.avatar) || null,
+          b.avatar === undefined ? (t.avatar || null) : (avatarOf(b.avatar) || null),
           str(b.phone, 32) || null,
           str(b.email, 128) || null,
           str(b.joined_at, 10) || null,
@@ -227,28 +227,65 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
     }
   });
 
-  // 教师本人：查看 / 修改自己的资料（小程序端「我的」用）
+  // 教师本人：查看 / 修改自己的资料（网页侧边栏头像弹窗 + 小程序「我的」共用）
+  // photos 历史可能是单张 data URL 或 JSON 数组，统一转成数组返回，便于两端直接渲染。
+  const photosArray = (raw) => {
+    if (!raw) return [];
+    try {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) return arr;
+    } catch { /* 兼容历史单张 data URL */ }
+    return String(raw).indexOf('data:image/') === 0 ? [String(raw)] : [];
+  };
   api.get('/api/teacher/profile', authenticate, async (req, res) => {
     if (req.user.role !== 'teacher' || !req.user.teacherId) return res.status(403).json({ error: '仅教师可访问' });
     const [t] = await q(
-      `SELECT id,name,gender,title,bio,avatar,phone,email,joined_at,status
+      `SELECT id,name,gender,title,bio,resume,avatar,photos,phone,email,joined_at,status
          FROM teachers WHERE id=?`,
       [req.user.teacherId]
     );
     if (!t) return res.status(404).json({ error: '教师不存在' });
-    res.json(t);
+    res.json({ ...t, photos: photosArray(t.photos) });
   });
 
   api.put('/api/teacher/profile', authenticate, async (req, res) => {
     if (req.user.role !== 'teacher' || !req.user.teacherId) return res.status(403).json({ error: '仅教师可访问' });
     const b = req.body || {};
-    await q('UPDATE teachers SET gender=?, phone=?, email=?, bio=? WHERE id=?', [
-      str(b.gender, 8) || null,
-      str(b.phone, 32) || null,
-      str(b.email, 128) || null,
-      str(b.bio, 2000) || null,
-      req.user.teacherId,
-    ]);
+    const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+    const fields = [];
+    const values = [];
+    const put = (col, v) => { fields.push(`${col}=?`); values.push(v); };
+    if (has('name')) {
+      const name = str(b.name, 50);
+      if (!name) return res.status(400).json({ error: '请填写教师姓名' });
+      put('name', name);
+    }
+    // 以下字段「未提交即不改、提交空串即清空」，避免整表覆盖误伤其他字段
+    if (has('gender')) put('gender', str(b.gender, 8) || null);
+    if (has('title')) put('title', str(b.title, 50) || '钢琴教师');
+    if (has('bio')) put('bio', str(b.bio, 2000) || null);
+    if (has('resume')) put('resume', str(b.resume, 20000) || null);
+    if (has('phone')) put('phone', str(b.phone, 32) || null);
+    if (has('email')) put('email', str(b.email, 128) || null);
+    if (has('avatar')) {
+      const avatar = str(b.avatar, 4 * 1024 * 1024);
+      if (avatar && !/^data:image\//.test(avatar)) return res.status(400).json({ error: '头像不是有效的图片数据' });
+      put('avatar', avatar || null);
+    }
+    if (has('photos')) {
+      const photos = str(b.photos, 4 * 1024 * 1024);
+      if (photos) {
+        let arr;
+        try { arr = JSON.parse(photos); } catch { return res.status(400).json({ error: '照片数据格式错误' }); }
+        if (!Array.isArray(arr) || arr.some((s) => typeof s !== 'string' || s.indexOf('data:image/') !== 0)) {
+          return res.status(400).json({ error: '照片数据格式错误' });
+        }
+      }
+      put('photos', photos || null);
+    }
+    if (!fields.length) return res.json({ ok: true });
+    values.push(req.user.teacherId);
+    await q(`UPDATE teachers SET ${fields.join(',')} WHERE id=?`, values);
     res.json({ ok: true });
   });
 }
