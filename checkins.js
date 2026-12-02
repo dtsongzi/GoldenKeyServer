@@ -320,8 +320,10 @@ export function mountCheckins(api, { authenticate, requireRole }) {
         byDay[d][key] += 1;
       }
       // 按学员维度：已确认(2)与预约中(1)都算该学员的一节课；打卡状态取本节课的处理结果
+      // 选中某个学员筛选时，只汇总该学员本人，避免同课次其他学员混进来让筛选看起来"不生效"
       [...(r.students || []), ...(r.pendingStudents || [])].forEach((s) => {
         if (!s || !s.id) return;
+        if (memberId && Number(s.id) !== memberId) return;
         if (!byStudent[s.id]) byStudent[s.id] = { memberId: s.id, name: s.name, ...emptyCount(), courses: {} };
         const st = byStudent[s.id];
         st.total += 1;
