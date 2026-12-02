@@ -1075,6 +1075,131 @@ api.get('/api/admin/charts', authenticate, requireRole('admin'), async (req, res
   res.json({ bookingTrend, recordTrend, courseDist, teacherWorkload, statusBreakdown });
 });
 
+// 教师维度概览：网页端与小程序端共用同一套口径，全部按当前教师隔离。
+async function teacherOverviewStats(tid) {
+  const empty = {
+    members: 0, courses: 0, bookings: 0, pendingBookings: 0, records: 0,
+    availableSlots: 0, today: 0, pendingEnroll: 0, upcoming: 0,
+  };
+  if (!tid) return empty;
+  const [m, c, b, p, r, s, t, e, u] = await Promise.all([
+    q(
+      `SELECT COUNT(DISTINCT m.id) c FROM members m
+       WHERE m.status=1 AND (
+         EXISTS (SELECT 1 FROM enrollments e JOIN courses c ON c.id=e.course_id
+                 WHERE e.member_id=m.id AND e.status=1 AND c.teacher_id=?)
+         OR EXISTS (SELECT 1 FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+                    WHERE ls.member_id=m.id AND l.teacher_id=?)
+       )`, [tid, tid]
+    ),
+    q('SELECT COUNT(*) c FROM courses WHERE teacher_id=? AND status=1', [tid]),
+    q(`SELECT COUNT(*) c FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+       WHERE l.teacher_id=? AND l.lesson_status='normal' AND ls.status IN (1,2)`, [tid]),
+    q(`SELECT COUNT(*) c FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+       WHERE l.teacher_id=? AND l.lesson_status='normal' AND ls.status=1`, [tid]),
+    q(`SELECT COUNT(DISTINCT ck.lesson_id) c FROM lesson_checkins ck
+       JOIN lessons l ON l.id=ck.lesson_id
+       WHERE l.teacher_id=? AND ck.type IN ('normal','makeup')`, [tid]),
+    q(`SELECT COUNT(*) c FROM lessons
+       WHERE teacher_id=? AND lesson_status='normal' AND slot_date>=CURDATE()`, [tid]),
+    q(`SELECT COUNT(*) c FROM lessons
+       WHERE teacher_id=? AND lesson_status='normal' AND slot_date=CURDATE()`, [tid]),
+    q(`SELECT COUNT(*) c FROM enrollments e JOIN courses c ON c.id=e.course_id
+       WHERE c.teacher_id=? AND e.status=0`, [tid]),
+    q(`SELECT COUNT(*) c FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+       WHERE l.teacher_id=? AND l.slot_date>=CURDATE() AND ls.status IN (1,2)`, [tid]),
+  ]);
+  return {
+    members: Number(m[0].c || 0), courses: Number(c[0].c || 0),
+    bookings: Number(b[0].c || 0), pendingBookings: Number(p[0].c || 0),
+    records: Number(r[0].c || 0), availableSlots: Number(s[0].c || 0),
+    today: Number(t[0].c || 0), pendingEnroll: Number(e[0].c || 0),
+    upcoming: Number(u[0].c || 0),
+  };
+}
+
+// 教师专属图表：趋势与分布都只统计该教师名下 lessons。
+async function teacherChartData(tid) {
+  const dates = lastNDates(14);
+  const emptyTrend = dates.map((d) => ({ date: d, count: 0 }));
+  if (!tid) {
+    return {
+      bookingTrend: emptyTrend, recordTrend: emptyTrend.map((d) => ({ ...d })),
+      courseDist: [], studentDist: [], statusBreakdown: [], checkinBreakdown: [],
+    };
+  }
+  const [bkRows, rcRows, courseRows, studentRows, statusRows, checkinRows] = await Promise.all([
+    q(
+      `SELECT l.slot_date, COUNT(*) c FROM lesson_students ls
+       JOIN lessons l ON l.id=ls.lesson_id
+       WHERE l.teacher_id=? AND ls.status IN (1,2) AND l.slot_date>=?
+       GROUP BY l.slot_date`, [tid, dates[0]]
+    ),
+    q(
+      `SELECT ck.slot_date, COUNT(*) c FROM lesson_checkins ck
+       JOIN lessons l ON l.id=ck.lesson_id
+       WHERE l.teacher_id=? AND ck.type IN ('normal','makeup') AND ck.slot_date>=?
+       GROUP BY ck.slot_date`, [tid, dates[0]]
+    ),
+    q(
+      `SELECT COALESCE(c.title, l.title) AS name, COUNT(ls.member_id) AS value
+       FROM lessons l
+       LEFT JOIN courses c ON c.id=l.course_id
+       LEFT JOIN lesson_students ls ON ls.lesson_id=l.id AND ls.status IN (1,2)
+       WHERE l.teacher_id=?
+       GROUP BY COALESCE(c.title, l.title)
+       HAVING value>0 ORDER BY value DESC LIMIT 8`, [tid]
+    ),
+    q(
+      `SELECT m.name AS name, COUNT(*) AS value
+       FROM lesson_students ls
+       JOIN lessons l ON l.id=ls.lesson_id
+       JOIN members m ON m.id=ls.member_id
+       WHERE l.teacher_id=? AND ls.status IN (1,2)
+       GROUP BY m.id, m.name ORDER BY value DESC LIMIT 8`, [tid]
+    ),
+    q(
+      `SELECT SUM(ls.status=1) pending, SUM(ls.status=2) confirmed, SUM(ls.status=3) cancelled
+       FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+       WHERE l.teacher_id=?`, [tid]
+    ),
+    q(
+      `SELECT ck.type AS type, COUNT(*) AS value
+       FROM lesson_checkins ck JOIN lessons l ON l.id=ck.lesson_id
+       WHERE l.teacher_id=? GROUP BY ck.type`, [tid]
+    ),
+  ]);
+  const bkMap = Object.fromEntries(bkRows.map((r) => [r.slot_date, Number(r.c)]));
+  const rcMap = Object.fromEntries(rcRows.map((r) => [r.slot_date, Number(r.c)]));
+  const bs = statusRows[0] || {};
+  const typeNames = {
+    normal: '正常打卡', makeup: '补打卡',
+    student_cancel: '学员取消', teacher_cancel: '教师取消',
+  };
+  const checkinMap = Object.fromEntries(checkinRows.map((r) => [r.type, Number(r.value)]));
+  return {
+    bookingTrend: dates.map((d) => ({ date: d, count: bkMap[d] || 0 })),
+    recordTrend: dates.map((d) => ({ date: d, count: rcMap[d] || 0 })),
+    courseDist: courseRows.map((r) => ({ name: r.name || '未命名课程', value: Number(r.value) })),
+    studentDist: studentRows.map((r) => ({ name: r.name || `学员${r.id || ''}`, value: Number(r.value) })),
+    statusBreakdown: [
+      { name: '待审核', value: Number(bs.pending || 0) },
+      { name: '已确认', value: Number(bs.confirmed || 0) },
+      { name: '未通过/已取消', value: Number(bs.cancelled || 0) },
+    ],
+    checkinBreakdown: Object.entries(typeNames)
+      .map(([type, name]) => ({ name, value: checkinMap[type] || 0 }))
+      .filter((d) => d.value > 0),
+  };
+}
+
+api.get('/api/teacher/stats', authenticate, requireRole('teacher'), async (req, res) => {
+  res.json(await teacherOverviewStats(req.user.teacherId));
+});
+api.get('/api/teacher/charts', authenticate, requireRole('teacher'), async (req, res) => {
+  res.json(await teacherChartData(req.user.teacherId));
+});
+
 // ==================================================================
 // 小程序端：教师 / 学生 双角色（无管理员）
 // 教师：只能调整自己名下「已上架」课程的可约时段
@@ -1758,17 +1883,14 @@ api.get('/api/app/records', authenticate, requireRole('student'), async (req, re
 });
 
 // ---------- 教师：概览 / 已上架课程 / 可约时段 / 学生预约 ----------
+// 与网页端教师概览共用 teacherOverviewStats，避免两端数字口径不一致。
 api.get('/api/app/teacher/overview', authenticate, requireRole('teacher'), async (req, res) => {
-  const t = todayStr();
-  const [a] = await q('SELECT COUNT(*) c FROM lessons WHERE teacher_id=? AND lesson_status=\'normal\' AND slot_date>=?', [req.user.teacherId, t]);
-  const [b] = await q('SELECT COUNT(*) c FROM lessons l JOIN lesson_students ls ON ls.lesson_id=l.id WHERE l.teacher_id=? AND l.slot_date>=?', [req.user.teacherId, t]);
-  const [c] = await q('SELECT COUNT(*) c FROM courses WHERE teacher_id=? AND status=1', [req.user.teacherId]);
-  const [d] = await q('SELECT COUNT(*) c FROM lessons l JOIN lesson_students ls ON ls.lesson_id=l.id WHERE l.teacher_id=? AND l.slot_date=?', [req.user.teacherId, t]);
-  const [e] = await q(
-    `SELECT COUNT(*) c FROM enrollments e JOIN courses c ON c.id=e.course_id
-     WHERE c.teacher_id=? AND e.status=0`, [req.user.teacherId]
-  );
-  res.json({ openSlots: a.c, upcoming: b.c, courses: c.c, today: d.c, pendingEnroll: e.c });
+  const s = await teacherOverviewStats(req.user.teacherId);
+  res.json({
+    ...s,
+    // 兼容小程序旧字段名
+    openSlots: s.availableSlots,
+  });
 });
 
 // 教师只能看到自己名下、且已经上架的课程；管理员可指定 teacherId 代看
