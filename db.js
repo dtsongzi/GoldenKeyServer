@@ -102,6 +102,27 @@ export async function ensureSchemaColumns() {
       console.warn(`[db] 字段 ${table}.${column} 补建失败（不影响启动）：`, err && err.message);
     }
   }
+
+  // 老库的字段可能已存在但类型过短（如 courses.cover_image 仍是 VARCHAR(512)，
+  // 装不下 base64 封面），只补「缺失字段」不够，这里按目标类型纠正。
+  const retype = [
+    ['courses', 'cover_image', 'longtext', "LONGTEXT NULL COMMENT '课程封面 base64'"],
+  ];
+  for (const [table, column, expectedType, definition] of retype) {
+    try {
+      const [rows] = await pool.query(
+        `SELECT COLUMN_TYPE FROM information_schema.columns
+         WHERE table_schema=DATABASE() AND table_name=? AND column_name=? LIMIT 1`,
+        [table, column]
+      );
+      if (!rows.length) continue; // 上一步会补建
+      if (String(rows[0].COLUMN_TYPE || '').toLowerCase() === expectedType) continue;
+      await pool.query(`ALTER TABLE \`${table}\` MODIFY COLUMN \`${column}\` ${definition}`);
+      console.log(`[db] 已纠正字段类型 ${table}.${column} → ${expectedType}`);
+    } catch (err) {
+      console.warn(`[db] 字段 ${table}.${column} 类型纠正失败（不影响启动）：`, err && err.message);
+    }
+  }
 }
 
 export default pool;
