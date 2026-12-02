@@ -47,15 +47,27 @@ const barePath = (p) =>
 app.use((req, res, next) => {
   if (!barePath(req.path).startsWith('/api')) return next();
   const t0 = Date.now();
+  // 捕获响应体里的 error 文案：4xx 是业务校验失败（如课表日期超出范围），
+  // 管理员在后台必须能看到具体原因，否则只有一句「HTTP 400」无从排查。
+  const origJson = res.json.bind(res);
+  res.json = (body) => {
+    try { req._respBody = body; } catch { /* 忽略 */ }
+    return origJson(body);
+  };
   res.on('finish', () => {
-    console.log(`[api] ${req.method} ${req.originalUrl} → ${res.statusCode} ${Date.now() - t0}ms`);
-    // 5xx 兜底：handler 直接 res.status(500) 而没抛异常时也能进日志表
-    if (res.statusCode >= 500 && !req._errorLogged) {
+    const status = res.statusCode;
+    console.log(`[api] ${req.method} ${req.originalUrl} → ${status} ${Date.now() - t0}ms`);
+    // 4xx/5xx 都进日志表（401 登录态过期太频繁，不记）：handler 直接 res.status(4xx/5xx)
+    // 而没抛异常时也能被采集；5xx 用 error 级，4xx 用 warn 级。
+    if (status >= 400 && status !== 401 && !req._errorLogged) {
+      const body = req._respBody || {};
+      const errText = String(body.error || body.message || '');
       recordError({
-        source: 'server', level: 'error',
-        message: `HTTP ${res.statusCode} ${req.method} ${barePath(req.originalUrl || req.path)}`,
+        source: 'server', level: status >= 500 ? 'error' : 'warn',
+        message: `HTTP ${status} ${req.method} ${barePath(req.originalUrl || req.path)}${errText ? '：' + errText : ''}`,
         url: req.originalUrl, role: req.user?.role, userId: req.user?.uid || req.user?.username,
-        ip: req.ip, details: { method: req.method, status: res.statusCode, durationMs: Date.now() - t0 },
+        ip: req.ip,
+        details: { method: req.method, status, durationMs: Date.now() - t0, response: body },
       });
     }
   });
@@ -2307,8 +2319,8 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
   if (!tid) return res.status(400).json({ error: '未指定教师' });
   const { from, to } = b;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(from || '')) || !/^\d{4}-\d{2}-\d{2}$/.test(String(to || '')))
-    return res.status(400).json({ error: '课表日期范围错误' });
-  if (String(from) > String(to)) return res.status(400).json({ error: '开始日期不能晚于结束日期' });
+    return res.status(400).json({ error: `课表日期范围错误（from=${from || '空'}, to=${to || '空'}）` });
+  if (String(from) > String(to)) return res.status(400).json({ error: `开始日期不能晚于结束日期（${from} > ${to}）` });
   // 统一 Lesson 结构（lessons，snake_case）为主，兼容旧版 slots（camelCase）。
   // 两端数据模式一致：快照与保存都提交同一份 lessons 数组。
   const raw = Array.isArray(b.lessons) ? b.lessons : (Array.isArray(b.slots) ? b.slots : []);
@@ -2321,20 +2333,27 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     : [];
   const courseMap = new Map(courses.map((c) => [String(c.id), c]));
   const normalized = [];
-  for (const s of raw) {
+  for (let i = 0; i < raw.length; i++) {
+    const s = raw[i];
     const date = String(val(s, 'slot_date', 'date') || '');
+    // 带上第几条与具体日期/范围，管理员日志里能直接定位是哪节课越界
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date < from || date > to)
-      return res.status(400).json({ error: '课表日期超出范围' });
+      return res.status(400).json({ error: `课表日期超出范围（第${i + 1}条 ${date || '空'}，允许 ${from}~${to}）` });
     const cid = Number(val(s, 'course_id', 'courseId')) || 0;
     if (cid) {
       const c = courseMap.get(String(cid));
       if (!c || c.status !== 1 || String(c.teacher_id) !== String(tid))
-        return res.status(403).json({ error: '只能安排该教师名下已上架课程' });
+        return res.status(403).json({ error: `只能安排该教师名下已上架课程（第${i + 1}条 课程${cid}）` });
     }
     const startV = val(s, 'start_time', 'start'), endV = val(s, 'end_time', 'end');
-    const st = minOf(startV), en = minOf(endV);
+    const st = minOf(startV);
+    let en = minOf(endV);
+    // 历史课次 end_time 可能为 NULL（shapeLesson 补成空串，小程序基线 composeSchedule 直接透传），
+    // 空串会被 minOf 解析成 0 从而 en<=st 报 400。仅当 end 确实为空时按 1 小时补出结束时间，
+    // 避免整学期保存被一条老数据卡死；非空的非法值（如 00:00）仍然如实报错，不掩盖脏数据。
+    if (!String(endV == null ? '' : endV).trim() && Number.isFinite(st)) en = st + 60;
     if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st || en - st < 30 || st < 6 * 60 || en > 24 * 60)
-      return res.status(400).json({ error: `课表时段不合法：${date} ${startV || ''}-${endV || ''}` });
+      return res.status(400).json({ error: `课表时段不合法（第${i + 1}条 ${date} ${startV || ''}-${endV == null || endV === '' ? '空' : endV}）` });
     const studentsRaw = s.student_ids ?? s.students ?? s.studentIds;
     const students = Array.isArray(studentsRaw) ? studentsRaw : (s.studentId ? [s.studentId] : null);
     normalized.push({
