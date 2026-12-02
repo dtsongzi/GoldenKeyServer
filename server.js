@@ -259,7 +259,7 @@ api.get('/api/courses/:id', async (req, res) => {
     [req.params.id]
   );
   if (!row) return res.status(404).json({ error: 'not found' });
-  res.json(row);
+  res.json({ ...row, photos: parseCoursePhotos(row.photos) });
 });
 
 api.get('/api/availability', async (req, res) => {
@@ -439,6 +439,30 @@ api.get('/api/admin/courses', authenticate, requireRole('admin'), async (req, re
   );
   res.json(rows);
 });
+// 课程照片：base64 data URL 的 JSON 数组，不限制张数（体积总量仍受请求体 8mb 上限约束）。
+// 与教师照片同口径：只接受 data:image/ 开头的字符串，单张截断 4MB 防止异常数据塞爆库。
+function coursePhotosOf(v) {
+  if (v === undefined || v === null || v === '') return '[]';
+  let arr = v;
+  if (typeof v === 'string') {
+    try { arr = JSON.parse(v); } catch { return null; }
+  }
+  if (!Array.isArray(arr)) return null;
+  const clean = arr
+    .filter((x) => typeof x === 'string' && x)
+    .map((x) => String(x).slice(0, 4 * 1024 * 1024));
+  if (clean.some((x) => x.indexOf('data:image/') !== 0)) return null;
+  return JSON.stringify(clean);
+}
+// 读出时把库里的 JSON 数组字符串统一转成数组，兼容历史单张 data URL。
+function parseCoursePhotos(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => !!x) : [raw];
+  } catch { return [raw]; }
+}
+
 // 边界校验：总课次数必须是非负整数，防止负数污染课次台账
 function validLessonCount(v, label = '总课次数') {
   const n = Number(v);
@@ -457,14 +481,16 @@ function courseDurationOf(v) {
 
 // 管理员：新建
 api.post('/api/admin/courses', authenticate, requireRole('admin'), async (req, res) => {
-  const { title, category, description, cover_image, price, duration_min, total_lessons, teacher_id, status, sort } = req.body;
+  const { title, category, description, cover_image, photos, price, duration_min, total_lessons, teacher_id, status, sort } = req.body;
   const lc = validLessonCount(total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const photoJson = coursePhotosOf(photos);
+  if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   const duration = courseDurationOf(duration_min);
   const r = await q(
-    `INSERT INTO courses (title,category,description,cover_image,price,duration_min,total_lessons,hours,teacher_id,status,sort)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-    [title, category, description, cover_image, price || 0, duration,
+    `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,hours,teacher_id,status,sort)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [title, category, description, cover_image, photoJson, price || 0, duration,
      lc.value, courseHoursOf(duration, lc.value), teacher_id || null, status ?? 1, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
@@ -475,9 +501,11 @@ api.put('/api/admin/courses/:id', authenticate, requireRole('admin'), async (req
   const lc = validLessonCount(b.total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
   const duration = courseDurationOf(b.duration_min);
+  const photoJson = coursePhotosOf(b.photos);
+  if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   await q(
-    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,price=?,duration_min=?,total_lessons=?,hours=?,teacher_id=?,status=?,sort=? WHERE id=?`,
-    [b.title, b.category, b.description, b.cover_image, b.price, duration,
+    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,price=?,duration_min=?,total_lessons=?,hours=?,teacher_id=?,status=?,sort=? WHERE id=?`,
+    [b.title, b.category, b.description, b.cover_image, photoJson, b.price, duration,
      lc.value, courseHoursOf(duration, lc.value), b.teacher_id, b.status, b.sort, req.params.id]
   );
   res.json({ ok: true });
@@ -505,14 +533,16 @@ api.get('/api/teacher/courses', authenticate, requireRole('teacher'), async (req
 });
 // 教师：提交新课申请（status=2 待审核）
 api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (req, res) => {
-  const { title, category, description, cover_image, price, duration_min, total_lessons, sort } = req.body;
+  const { title, category, description, cover_image, photos, price, duration_min, total_lessons, sort } = req.body;
   const lc = validLessonCount(total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const photoJson = coursePhotosOf(photos);
+  if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   const duration = courseDurationOf(duration_min);
   const r = await q(
-    `INSERT INTO courses (title,category,description,cover_image,price,duration_min,total_lessons,hours,teacher_id,status,sort)
-     VALUES (?,?,?,?,?,?,?,?,?,2,?)`,
-    [title, category, description, cover_image, price || 0, duration,
+    `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,hours,teacher_id,status,sort)
+     VALUES (?,?,?,?,?,?,?,?,?,?,2,?)`,
+    [title, category, description, cover_image, photoJson, price || 0, duration,
      lc.value, courseHoursOf(duration, lc.value), req.user.teacherId, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
@@ -530,10 +560,12 @@ api.put('/api/teacher/courses/:id', authenticate, requireRole('teacher'), async 
   const lc = validLessonCount(b.total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
   const duration = courseDurationOf(b.duration_min);
+  const photoJson = coursePhotosOf(b.photos);
+  if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   // 缺省值显式转空串，避免字段未提交时被写成 NULL（两端表单都会全量提交）
   await q(
-    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,duration_min=?,total_lessons=?,hours=? WHERE id=?`,
-    [title, String(b.category ?? ''), String(b.description ?? ''), String(b.cover_image ?? ''), duration,
+    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,duration_min=?,total_lessons=?,hours=? WHERE id=?`,
+    [title, String(b.category ?? ''), String(b.description ?? ''), String(b.cover_image ?? ''), photoJson, duration,
      lc.value, courseHoursOf(duration, lc.value), req.params.id]
   );
   res.json({ ok: true });

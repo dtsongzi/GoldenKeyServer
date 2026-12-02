@@ -76,6 +76,7 @@ export async function ensureScheduleIndexes() {
 export async function ensureSchemaColumns() {
   const wanted = [
     ['courses', 'cover_image', "LONGTEXT COMMENT '课程封面 base64'"],
+    ['courses', 'photos', "LONGTEXT NULL COMMENT '课程照片 base64 data URL 的 JSON 数组'"],
     ['courses', 'total_lessons', "INT NOT NULL DEFAULT 0 COMMENT '默认总课次数'"],
     // 教师资料：头像/照片是 base64 data URL，履历可能很长，老库缺列时惰性补齐
     ['teachers', 'resume', 'LONGTEXT NULL'],
@@ -111,6 +112,7 @@ export async function ensureSchemaColumns() {
   // 装不下 base64 封面），只补「缺失字段」不够，这里按目标类型纠正。
   const retype = [
     ['courses', 'cover_image', 'longtext', "LONGTEXT NULL COMMENT '课程封面 base64'"],
+    ['courses', 'photos', 'longtext', "LONGTEXT NULL COMMENT '课程照片 base64 data URL 的 JSON 数组'"],
     ['teachers', 'avatar', 'longtext', 'LONGTEXT NULL'],
     ['teachers', 'photos', 'longtext', 'LONGTEXT NULL'],
   ];

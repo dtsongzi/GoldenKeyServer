@@ -340,6 +340,7 @@ CREATE TABLE IF NOT EXISTS courses (
   category VARCHAR(50) DEFAULT '钢琴课',
   description TEXT,
   cover_image LONGTEXT COMMENT '课程封面，base64 data URL',
+  photos LONGTEXT NULL COMMENT '课程照片，base64 data URL 的 JSON 数组（不限数量）',
   price DECIMAL(10,2) DEFAULT 0,
   duration_min INT DEFAULT 60,
   total_lessons INT NOT NULL DEFAULT 0 COMMENT '课程默认总课次数（与学期无关）',
