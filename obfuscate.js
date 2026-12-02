@@ -7,7 +7,6 @@ import JavaScriptObfuscator from 'javascript-obfuscator';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(here, 'dist');
-const SKIP = [/\.json$/, /node_modules[\\/]/, /\.sql$/];
 
 if (!fs.existsSync(DIST)) {
   console.error('✗ dist 不存在，请先执行 build.sh');
@@ -19,7 +18,6 @@ let count = 0;
 
 for (const name of files) {
   const file = path.join(DIST, name);
-  if (SKIP.some((p) => p.test(file))) continue;
   const code = fs.readFileSync(file, 'utf8');
   const result = JavaScriptObfuscator.obfuscate(code, {
     target: 'node',

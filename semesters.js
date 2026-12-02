@@ -5,7 +5,6 @@
 import pool from './db.js';
 
 const dateOk = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
-const num = (v) => (v === '' || v == null ? null : Number(v));
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
 // 当前学期：优先取 is_current=1；没有时退回「今天所在且启用」的学期；再没有取最近的一个启用学期

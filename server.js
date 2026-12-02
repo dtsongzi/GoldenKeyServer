@@ -1295,7 +1295,6 @@ api.get('/api/teacher/charts', authenticate, requireRole('teacher'), async (req,
 // 教师：只能调整自己名下「已上架」课程的可约时段
 // 学生：只能按教师已开放的可约时段预约
 // ==================================================================
-const BOOKING_STATUS = { 1: '待确认', 2: '已确认', 3: '已取消', 4: '已完成' };
 
 function todayStr() {
   const d = new Date();
@@ -1375,21 +1374,6 @@ function shapeLesson(l, students = []) {
 }
 
 // setLessonStudents 统一由 lessons.js 导出（见顶部 import），避免两处实现漂移。
-
-// 某教师在日期区间内、已被学生占用的时间区间（按日期分组）
-async function occupiedRanges(teacherId, from, to) {
-  const rows = await q(
-    `SELECT l.slot_date, l.start_time, l.end_time FROM lessons l
-     JOIN lesson_students ls ON ls.lesson_id=l.id
-     WHERE l.teacher_id=? AND l.lesson_status='normal' AND l.slot_date BETWEEN ? AND ?`,
-    [teacherId, from, to]
-  );
-  const map = {};
-  for (const r of rows) {
-    (map[r.slot_date] ||= []).push([minOf(r.start_time), minOf(r.end_time)]);
-  }
-  return map;
-}
 
 // ---------- 登录 / 身份 ----------
 api.post('/api/app/login', async (req, res) => {
@@ -2033,28 +2017,6 @@ api.get('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'),
     };
   }));
 });
-
-// 删除一批 availability 时，同步取消其上的有效预约并通知学员。
-// 覆盖已预约时段与手动删除走同一规则：先取消预约、再删时段，学员会收到调整通知。
-async function cancelBookingsForSlots(conn, tid, ids) {
-  if (!Array.isArray(ids) || !ids.length) return 0;
-  const [rows] = await conn.query(
-    `SELECT b.id, b.member_id, b.slot_date, b.start_time
-     FROM bookings b
-     JOIN availability a ON a.teacher_id=b.teacher_id AND a.slot_date=b.slot_date AND a.start_time=b.start_time
-     WHERE a.id IN (?) AND a.teacher_id=? AND b.status IN (1,2)`,
-    [ids, tid]
-  );
-  for (const b of rows) {
-    await conn.query('UPDATE bookings SET status=3 WHERE id=?', [b.id]);
-    await conn.query(
-      `INSERT INTO messages (member_id,type,title,content,related_id)
-       VALUES (?, 'booking_cancel', '课程安排已调整', ?, ?)`,
-      [b.member_id, `教师调整了 ${b.slot_date} ${hhmm(b.start_time)} 的课程安排，原预约已取消，请重新选择时间。`, b.id]
-    );
-  }
-  return rows.length;
-}
 
 // 批量开放可约时段：课程必须在自己（或管理员指定教师）名下且已上架。
 // 支持两种入参：
