@@ -61,13 +61,18 @@ function normalizeType(r) {
   return Number(r.is_makeup) ? 'makeup' : 'normal';
 }
 
-async function listLessonsWithCheckin(req, { from, to, teacherId }) {
+async function listLessonsWithCheckin(req, { from, to, teacherId, memberId }) {
   const tid = await scopeTeacher(req, teacherId);
   let sql = `${SELECT_LESSON} WHERE 1=1`;
   const p = [];
   if (tid) { sql += ' AND l.teacher_id=?'; p.push(tid); }
   if (dateOk(from)) { sql += ' AND l.slot_date>=?'; p.push(from); }
   if (dateOk(to)) { sql += ' AND l.slot_date<=?'; p.push(to); }
+  const mid = Number(memberId || 0);
+  if (mid) {
+    sql += ' AND EXISTS (SELECT 1 FROM lesson_students ls WHERE ls.lesson_id=l.id AND ls.member_id=? AND ls.status IN (1,2))';
+    p.push(mid);
+  }
   sql += ' ORDER BY l.slot_date, l.start_time, l.id';
   const [rows] = await pool.query(sql, p);
   const { approved, pending } = await studentsOf(rows.map((r) => r.id));
@@ -279,26 +284,39 @@ export function mountCheckins(api, { authenticate, requireRole }) {
       const lastDay = new Date(y, m, 0).getDate();
       to = `${month}-${String(lastDay).padStart(2, '0')}`;
     }
-    const rows = await listLessonsWithCheckin(req, { from, to, teacherId: req.query.teacherId });
+    const memberId = Number(req.query.memberId || 0);
+    const rows = await listLessonsWithCheckin(req, { from, to, teacherId: req.query.teacherId, memberId });
 
-    const emptyDay = () => ({ total: 0, checked: 0, normal: 0, makeup: 0, student_cancel: 0, teacher_cancel: 0 });
+    const emptyCount = () => ({ total: 0, checked: 0, normal: 0, makeup: 0, student_cancel: 0, teacher_cancel: 0 });
     const byDay = {};
-    const summary = { total: 0, checked: 0, normal: 0, makeup: 0, student_cancel: 0, teacher_cancel: 0, unchecked: 0, rate: 0 };
+    const byStudent = {};
+    const summary = { ...emptyCount(), unchecked: 0, rate: 0 };
     rows.forEach((r) => {
       summary.total += 1;
       const d = r.slot_date;
-      if (!byDay[d]) byDay[d] = { date: d, ...emptyDay() };
+      if (!byDay[d]) byDay[d] = { date: d, ...emptyCount() };
       byDay[d].total += 1;
+      const key = CHECKIN_TYPES.includes(r.checkinType) ? r.checkinType : 'normal';
       if (r.checked) {
         summary.checked += 1;
         byDay[d].checked += 1;
-        const key = CHECKIN_TYPES.includes(r.checkinType) ? r.checkinType : 'normal';
         summary[key] += 1;
         byDay[d][key] += 1;
       }
+      // 按学员维度：已确认(2)与预约中(1)都算该学员的一节课；打卡状态取本节课的处理结果
+      [...(r.students || []), ...(r.pendingStudents || [])].forEach((s) => {
+        if (!s || !s.id) return;
+        if (!byStudent[s.id]) byStudent[s.id] = { memberId: s.id, name: s.name, ...emptyCount() };
+        const st = byStudent[s.id];
+        st.total += 1;
+        if (r.checked) { st.checked += 1; st[key] += 1; }
+      });
     });
     summary.unchecked = summary.total - summary.checked;
     summary.rate = summary.total ? Math.round(summary.checked * 100 / summary.total) : 0;
+    const students = Object.values(byStudent)
+      .map((s) => ({ ...s, unchecked: s.total - s.checked, rate: s.total ? Math.round(s.checked * 100 / s.total) : 0 }))
+      .sort((a, b) => b.total - a.total || String(a.name).localeCompare(String(b.name), 'zh'));
     const detailDate = dateOk(req.query.date) ? req.query.date : '';
     const details = rows
       .filter((r) => !detailDate || r.slot_date === detailDate)
@@ -312,7 +330,7 @@ export function mountCheckins(api, { authenticate, requireRole }) {
       }));
 
     res.json({
-      scope, semester, from, to, month, summary,
+      scope, semester, from, to, month, memberId, summary, students,
       days: Object.keys(byDay).sort().map((k) => byDay[k]),
       details,
     });
