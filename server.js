@@ -2440,9 +2440,24 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
   }
 });
 
-// 小程序排课页「指定学生」：教师/管理员可读全部学员精简列表
+// 排课/打卡「切换学员」精简列表：管理员可读全部学员；教师仅限本人学员
+// （报名通过本人课程，或已进入本人课次名单），与 /api/teacher/students 口径一致。
 api.get('/api/app/teacher/members', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, async (req, res) => {
-  res.json(await q('SELECT id,name,phone FROM members ORDER BY created_at DESC'));
+  if (req.user.role === 'admin') {
+    return res.json(await q('SELECT id,name,phone FROM members ORDER BY created_at DESC'));
+  }
+  const tid = req.user.teacherId;
+  res.json(await q(
+    `SELECT m.id, m.name, m.phone FROM members m
+     WHERE m.status=1 AND (
+       EXISTS (SELECT 1 FROM enrollments e JOIN courses c ON c.id=e.course_id
+               WHERE e.member_id=m.id AND e.status=1 AND c.teacher_id=?)
+       OR EXISTS (SELECT 1 FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+               WHERE ls.member_id=m.id AND l.teacher_id=?)
+     )
+     ORDER BY m.created_at DESC`,
+    [tid, tid]
+  ));
 });
 
 // 指定 / 更换学生：时段空闲则下单，已有预约则直接把该预约换成新学员（教师侧可随时改）
@@ -2457,6 +2472,22 @@ api.post('/api/app/teacher/assign', authenticate, requireRole('teacher', 'admin'
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
+    // 教师只能切换到本人学员（报名通过本人课程，或已进入本人课次名单）；管理员不限。
+    if (req.user.role === 'teacher') {
+      const [own] = await conn.query(
+        `SELECT 1 FROM members m WHERE m.id=? AND m.status=1 AND (
+           EXISTS (SELECT 1 FROM enrollments e JOIN courses c ON c.id=e.course_id
+                   WHERE e.member_id=m.id AND e.status=1 AND c.teacher_id=?)
+           OR EXISTS (SELECT 1 FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+                   WHERE ls.member_id=m.id AND l.teacher_id=?)
+         ) LIMIT 1`,
+        [memberId, tid, tid]
+      );
+      if (!own.length) {
+        await conn.rollback();
+        return res.status(403).json({ error: '只能指定本人的学员' });
+      }
+    }
     const [lessons] = await conn.query(
       'SELECT id FROM lessons WHERE teacher_id=? AND slot_date=? AND start_time=? FOR UPDATE',
       [tid, slotDate, stHms]

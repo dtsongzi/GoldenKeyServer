@@ -35,6 +35,22 @@ async function scopeTeacher(req, rawId) {
   return req.user ? req.user.teacherId : null;
 }
 
+// 切换学员时，教师只能选本人学员（报名通过本人课程，或已进入本人课次名单）；管理员不限。
+// 返回错误文案；null 表示校验通过。
+async function ensureMembersInScope(conn, memberIds, user) {
+  if (!memberIds.length || (user && user.role === 'admin')) return null;
+  const [rows] = await conn.query(
+    `SELECT m.id FROM members m WHERE m.id IN (?) AND m.status=1 AND (
+       EXISTS (SELECT 1 FROM enrollments e JOIN courses c ON c.id=e.course_id
+               WHERE e.member_id=m.id AND e.status=1 AND c.teacher_id=?)
+       OR EXISTS (SELECT 1 FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+               WHERE ls.member_id=m.id AND l.teacher_id=?)
+     )`,
+    [memberIds, user.teacherId, user.teacherId]
+  );
+  return rows.length === memberIds.length ? null : '所选学员不存在、已封禁或不在本人名下';
+}
+
 async function studentsOf(lessonIds) {
   const approved = {};
   const pending = {};
@@ -130,12 +146,10 @@ export function mountCheckins(api, { authenticate, requireRole }) {
         await conn.rollback();
         return res.status(403).json({ error: '只能修改本人的课程' });
       }
-      if (memberIds.length) {
-        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?) AND status=1', [memberIds]);
-        if (mem.length !== memberIds.length) {
-          await conn.rollback();
-          return res.status(400).json({ error: '所选学员不存在或已封禁' });
-        }
+      const scopeErr = await ensureMembersInScope(conn, memberIds, req.user);
+      if (scopeErr) {
+        await conn.rollback();
+        return res.status(403).json({ error: scopeErr });
       }
       const [ck] = await conn.query('SELECT id FROM lesson_checkins WHERE lesson_id=?', [lessonId]);
       if (ck.length) {
@@ -207,17 +221,19 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      if (!stu.length && memberIds.length) {
-        const [mem] = await conn.query('SELECT id FROM members WHERE id IN (?) AND status=1', [memberIds]);
-        if (mem.length !== memberIds.length) {
+      if (memberIds.length) {
+        const scopeErr = await ensureMembersInScope(conn, memberIds, req.user);
+        if (scopeErr) {
           await conn.rollback();
-          return res.status(400).json({ error: '所选学员不存在或已封禁' });
+          return res.status(403).json({ error: scopeErr });
         }
-        await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
-        await conn.query(
-          'INSERT INTO lesson_students (lesson_id, member_id, status) VALUES ?',
-          [memberIds.map((id) => [lessonId, id, 2])]
-        );
+        if (!stu.length) {
+          await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
+          await conn.query(
+            'INSERT INTO lesson_students (lesson_id, member_id, status) VALUES ?',
+            [memberIds.map((id) => [lessonId, id, 2])]
+          );
+        }
       }
       const [r] = await conn.query(
         'INSERT INTO lesson_checkins (lesson_id, teacher_id, slot_date, type, note) VALUES (?,?,?,?,?)',
