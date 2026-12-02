@@ -2358,8 +2358,13 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     if (!String(endV == null ? '' : endV).trim() && Number.isFinite(st)) en = st + 60;
     if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st || en - st < MIN_LESSON_LEN || st < 6 * 60 || en > 24 * 60)
       return res.status(400).json({ error: `课表时段不合法（第${i + 1}条 ${date} ${startV || ''}-${endV == null || endV === '' ? '空' : endV}）` });
-    const studentsRaw = s.student_ids ?? s.students ?? s.studentIds;
-    const students = Array.isArray(studentsRaw) ? studentsRaw : (s.studentId ? [s.studentId] : null);
+    // 名单取值优先级：专用 id 字段 > 展示对象数组 > 单人。
+    // shapeLesson 返回的 students 是 [{id,name}] 对象数组、studentIds 是数字数组；
+    // 若某端原样回传而没带 student_ids，直接从 students 取会得到 NaN → 名单被静默清空，故在此统一规整成 id。
+    const studentsRaw = s.student_ids ?? s.studentIds ?? s.students;
+    const students = Array.isArray(studentsRaw)
+      ? studentsRaw.map((x) => (x && typeof x === 'object' ? (x.id ?? x.member_id) : x)).filter((x) => x != null)
+      : (s.studentId ? [s.studentId] : null);
     normalized.push({
       id: Number(s.id) || 0,   // 已创建课次带原 id：改时间时据此原地更新，而不是删旧建新
       date, st, en, cid, roomId: Number(val(s, 'classroom_id', 'classroomId')) || 0,
