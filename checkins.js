@@ -1,6 +1,7 @@
 // ================= 教师课程打卡 =================
 // 数据源为排课管理的正式课次 lessons；打卡记录 lesson_checkins（一节课一次，幂等）。
 // 类型：normal 打卡 / makeup 补打卡 / student_cancel 学员取消 / teacher_cancel 教师取消。
+// 四者视为同一次「课程处理」的不同子动作；学员取消与课程已绑定学员联动。
 // 仅 normal/makeup 累加学员课次；两种取消只记状态，不扣课次。
 // 教师只能看/打卡自己的课；管理员可指定 teacherId 查看任意教师。
 import pool from './db.js';
@@ -84,9 +85,11 @@ async function listLessonsWithCheckin(req, { from, to, teacherId }) {
       checked: !!r.checkin_id,
       hasStudents: students.length > 0,
       inCurrentSemester,
-      canCheckin: canMarkBase && r.slot_date === today,
-      canMakeup: canMarkBase && r.slot_date < today,
+      canCheckin: canMarkBase && r.slot_date === today && students.length > 0,
+      canMakeup: canMarkBase && r.slot_date < today && students.length > 0,
       canCancel: canCancelBase,
+      canStudentCancel: canCancelBase && students.length > 0,
+      canTeacherCancel: canCancelBase,
       checkinType: normalizeType(r),
       students,
       pendingStudents,
@@ -190,8 +193,9 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     const memberIds = Array.isArray(b.memberIds)
       ? [...new Set(b.memberIds.map(Number).filter(Boolean))]
       : [];
-    // 只有正常打卡/补打卡才要求有学员；取消操作允许无学员课程直接记录。
-    if (!isCancel && !stu.length && !memberIds.length)
+    // 打卡/补打卡/学员取消都要求已绑定学员；只有教师取消允许无学员课程直接记录。
+    const needStudents = !isCancel || requested === 'student_cancel';
+    if (needStudents && !stu.length && !memberIds.length)
       return res.status(400).json({ error: '该节课没有学生信息，请先指定学员' });
 
     const note = String(b.note || '').trim().slice(0, 255);
