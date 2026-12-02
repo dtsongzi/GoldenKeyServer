@@ -297,7 +297,7 @@ export function mountLessons(app, { q, authenticate }) {
     try {
       await conn.beginTransaction();
       if (ids.length) {
-        // 回滚已计入的课节台账，避免重置后课时残留
+        // 回滚已计入的课次台账，避免重置后课时残留
         const [checked] = await conn.query(
           `SELECT l.id AS lesson_id, l.course_id, ls.member_id,
                   ROUND(TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600,2) AS hrs
@@ -427,7 +427,7 @@ export function mountLessons(app, { q, authenticate }) {
     try {
       await conn.beginTransaction();
       if (removeIds.length) {
-        // 删除前回滚已打卡课节台账，避免「课没了但课节已扣」
+        // 删除前回滚已打卡课次台账，避免「课没了但课次已扣」
         await rollbackLessonHoursBatch(removeIds, conn);
         await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [removeIds]);
         await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [removeIds]);

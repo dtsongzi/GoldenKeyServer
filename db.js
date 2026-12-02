@@ -76,7 +76,7 @@ export async function ensureScheduleIndexes() {
 export async function ensureSchemaColumns() {
   const wanted = [
     ['courses', 'cover_image', "LONGTEXT COMMENT '课程封面 base64'"],
-    ['courses', 'total_lessons', "INT NOT NULL DEFAULT 0 COMMENT '默认总课节数'"],
+    ['courses', 'total_lessons', "INT NOT NULL DEFAULT 0 COMMENT '默认总课次数'"],
     ['members', 'status', "TINYINT NOT NULL DEFAULT 1 COMMENT '1正常 0封禁 2已删除'"],
     ['lesson_students', 'status', "TINYINT NOT NULL DEFAULT 2 COMMENT '1预约中 2已确认 3已取消'"],
     ['lesson_students', 'requested_at', 'DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP'],

@@ -43,7 +43,7 @@ export async function resolveSemesterSlot(slotDate, givenId) {
   return { ok: true, semester_id: hit.id };
 }
 
-// 报名审核通过时初始化课节台账：总课节取 courses.total_lessons，总时长取 courses.hours（仅教师统计）。
+// 报名审核通过时初始化课次台账：总课次取 courses.total_lessons，总时长取 courses.hours（仅教师统计）。
 // 已存在台账则只补 0 值字段，不覆盖老师已经改过的数据。
 export async function ensureCourseHours(memberId, courseId) {
   if (!memberId || !courseId) return;
@@ -60,8 +60,8 @@ export async function ensureCourseHours(memberId, courseId) {
   );
 }
 
-// 打卡 / 撤销打卡时增减课节台账：used_lessons +1/-1（对外口径），used_hours 同时按节时长累计（仅教师统计）。
-// 学员取消/教师取消不调用本函数，因此不扣学员课节数。
+// 打卡 / 撤销打卡时增减课次台账：used_lessons +1/-1（对外口径），used_hours 同时按节时长累计（仅教师统计）。
+// 学员取消/教师取消不调用本函数，因此不扣学员课次数。
 export async function adjustUsedHoursByLesson(lessonId, direction, conn = null) {
   // conn 由调用方传入时，所有语句都走同一事务连接（打卡/撤销打卡与台账累加必须原子）；
   // 未传则退回连接池，兼容手工修正等独立调用。
@@ -97,8 +97,8 @@ function minOfTime(t) {
   return (h || 0) * 60 + (m || 0) + (s || 0) / 60;
 }
 
-// 批量删除课节前回滚课节台账：凡已打卡（normal/makeup）的学员，used_lessons/used_hours 各减回来。
-// 与 reset 路径口径一致，避免「课没了但课节已扣」的残留。conn 必须传入以复用调用方事务。
+// 批量删除课次前回滚课次台账：凡已打卡（normal/makeup）的学员，used_lessons/used_hours 各减回来。
+// 与 reset 路径口径一致，避免「课没了但课次已扣」的残留。conn 必须传入以复用调用方事务。
 // 仅回滚打卡过的（ck.type IN normal/makeup），取消类打卡本就没扣，无需回滚。
 export async function rollbackLessonHoursBatch(lessonIds, conn) {
   if (!lessonIds || !lessonIds.length) return 0;
@@ -122,7 +122,7 @@ export async function rollbackLessonHoursBatch(lessonIds, conn) {
   return rows.length;
 }
 
-// 台账视图：对外一律课节数；小时字段保留仅供教师总体时长统计
+// 台账视图：对外一律课次数；小时字段保留仅供教师总体时长统计
 async function hoursView(rows) {
   return rows.map((r) => {
     const total = Number(r.total_lessons || 0);
@@ -136,7 +136,7 @@ async function hoursView(rows) {
       total_hours: round2(r.total_hours),
       used_hours: round2(r.used_hours),
       remaining_hours: round2(Math.max(round2(r.total_hours) - round2(r.used_hours), 0)),
-      lessons_text: `${used} / ${remaining} 课节`,
+      lessons_text: `${used} / ${remaining} 课次`,
     };
   });
 }
@@ -251,12 +251,12 @@ export function mountSemesters(api, { authenticate, requireRole }) {
     const courseId = Number(req.params.courseId);
     const b = req.body || {};
     if (b.total_lessons == null && b.used_lessons == null && b.total_hours == null && b.used_hours == null) {
-      return res.status(400).json({ error: '请提供总课节数或已上课节数' });
+      return res.status(400).json({ error: '请提供总课次数或已上课次数' });
     }
     if (req.user.role === 'teacher') {
       const [own] = await pool.query('SELECT teacher_id FROM courses WHERE id=?', [courseId]);
       if (!own.length || String(own[0].teacher_id) !== String(req.user.teacherId)) {
-        return res.status(403).json({ error: '只能修改自己名下课程的课节数' });
+        return res.status(403).json({ error: '只能修改自己名下课程的课次数' });
       }
     }
     const sets = [];
@@ -268,8 +268,8 @@ export function mountSemesters(api, { authenticate, requireRole }) {
       if (!Number.isInteger(v) || v < 0) { bad = `${label}须为非负整数`; return; }
       sets.push(`${column}=?`); vals.push(v);
     };
-    intField('total_lessons', 'total_lessons', '总课节数');
-    intField('used_lessons', 'used_lessons', '已上课节数');
+    intField('total_lessons', 'total_lessons', '总课次数');
+    intField('used_lessons', 'used_lessons', '已上课次数');
     if (bad) return res.status(400).json({ error: bad });
     if (b.total_hours != null) {
       const v = Number(b.total_hours);
@@ -281,7 +281,7 @@ export function mountSemesters(api, { authenticate, requireRole }) {
       if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: '已上时长须为非负数字' });
       sets.push('used_hours=?'); vals.push(round2(v));
     }
-    // 台账不存在则先补一条（总课节/时长取课程默认值），再按传入字段更新
+    // 台账不存在则先补一条（总课次/时长取课程默认值），再按传入字段更新
     await pool.query(
       `INSERT INTO student_course_hours (member_id,course_id,total_lessons,used_lessons,total_hours,used_hours)
        SELECT ?,?,COALESCE(total_lessons,0),0,COALESCE(hours,0),0 FROM courses WHERE id=?

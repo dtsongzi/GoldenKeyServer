@@ -1,7 +1,7 @@
 // ================= 教师课程打卡 =================
 // 数据源为排课管理的正式课次 lessons；打卡记录 lesson_checkins（一节课一次，幂等）。
 // 类型：normal 打卡 / makeup 补打卡 / student_cancel 学员取消 / teacher_cancel 教师取消。
-// 仅 normal/makeup 累加学员课节；两种取消只记状态，不扣课节。
+// 仅 normal/makeup 累加学员课次；两种取消只记状态，不扣课次。
 // 教师只能看/打卡自己的课；管理员可指定 teacherId 查看任意教师。
 import pool from './db.js';
 import { adjustUsedHoursByLesson, currentSemester } from './semesters.js';
@@ -214,7 +214,7 @@ export function mountCheckins(api, { authenticate, requireRole }) {
         'INSERT INTO lesson_checkins (lesson_id, teacher_id, slot_date, type, note) VALUES (?,?,?,?,?)',
         [lessonId, l.teacher_id, l.slot_date, type, note || null]
       );
-      // 学员取消 / 教师取消不扣学员课节数
+      // 学员取消 / 教师取消不扣学员课次数
       if (!isCancel) await adjustUsedHoursByLesson(lessonId, +1, conn);
       await conn.commit();
       res.json({ ok: true, id: r.insertId, already: false, type });
@@ -227,7 +227,7 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     }
   });
 
-  // 撤销打卡/取消记录：只有 normal/makeup 才回滚课节
+  // 撤销打卡/取消记录：只有 normal/makeup 才回滚课次
   api.delete(`${base}/:lessonId`, ...teacherOnly, async (req, res) => {
     const lessonId = Number(req.params.lessonId);
     const [rows] = await pool.query(

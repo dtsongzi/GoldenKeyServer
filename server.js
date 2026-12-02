@@ -402,8 +402,8 @@ api.get('/api/admin/courses', authenticate, requireRole('admin'), async (req, re
   );
   res.json(rows);
 });
-// 边界校验：总课节数必须是非负整数，防止负数污染课节台账
-function validLessonCount(v, label = '总课节数') {
+// 边界校验：总课次数必须是非负整数，防止负数污染课次台账
+function validLessonCount(v, label = '总课次数') {
   const n = Number(v);
   if (v === '' || v == null) return { ok: true, value: 0 };
   if (!Number.isInteger(n) || n < 0) return { ok: false, error: `${label}必须为非负整数` };
@@ -470,7 +470,7 @@ api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (re
   res.json({ ok: true, id: r.insertId });
 });
 
-// 课程明细：在读学员 + 已完成课时 + 按日课时分布（管理员 & 本人教师可看）
+// 课程明细：在读学员 + 已上课次（管理员 & 本人教师可看）；课次分布统一在上课记录页
 async function courseDetail(courseId, user) {
   const [course] = await q(
     `SELECT c.*, t.name AS teacher_name FROM courses c LEFT JOIN teachers t ON c.teacher_id=t.id WHERE c.id=?`,
@@ -478,7 +478,7 @@ async function courseDetail(courseId, user) {
   );
   if (!course) return null;
   if (user.role === 'teacher' && course.teacher_id !== user.teacherId) return { forbidden: true };
-  // 在读学员以「报名通过」为准，对外口径统一为课节数；hours 仅保留给教师总体时长统计。
+  // 在读学员以「报名通过」为准，对外口径统一为课次数；hours 仅保留给教师总体时长统计。
   const students = await q(
     `SELECT m.id, m.name, m.phone, e.id AS enrollment_id,
             COALESCE(sh.total_lessons, c.total_lessons, 0) AS total_lessons,
@@ -496,15 +496,8 @@ async function courseDetail(courseId, user) {
      ORDER BY m.name, m.phone`,
     [courseId]
   );
-  const dist = await q(
-    `SELECT l.slot_date AS date, COUNT(*) AS count FROM lessons l
-     JOIN lesson_students ls ON ls.lesson_id=l.id AND ls.status=2
-     JOIN lesson_checkins ck ON ck.lesson_id=l.id
-     WHERE l.course_id=? AND ck.type IN ('normal','makeup')
-     GROUP BY l.slot_date ORDER BY l.slot_date`,
-    [courseId]
-  );
-  return { course, students, distribution: dist };
+  // 课次分布已统一到「上课记录」页：由 records 接口按同一筛选条件生成
+  return { course, students };
 }
 api.get('/api/admin/courses/:id/detail', authenticate, requireRole('admin'), async (req, res) => {
   const d = await courseDetail(req.params.id, req.user);
@@ -520,7 +513,7 @@ api.get('/api/teacher/courses/:id/detail', authenticate, requireRole('teacher'),
 });
 
 // ================= 学生（会员） =================
-// 对外口径统一为课节数；小时仅用于教师总体时长统计。
+// 对外口径统一为课次数；小时仅用于教师总体时长统计。
 const MEMBER_LESSON_COUNTS = `
   (SELECT COUNT(*) FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id WHERE ls.member_id=m.id AND ls.status IN (1,2)) AS booking_count,
   (SELECT COUNT(*) FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
@@ -546,7 +539,7 @@ api.get('/api/admin/members', authenticate, requireRole('admin'), async (req, re
   res.json(rows);
 });
 
-// 教师：报名通过（本教师课程）或已进入课节名单的学员都要可见。
+// 教师：报名通过（本教师课程）或已进入课次名单的学员都要可见。
 // 修复：此前仅查 lesson_students，导致「学生报名后从未排课/预约」时教师看不到该学生。
 api.get('/api/teacher/students', authenticate, requireRole('teacher'), async (req, res) => {
   const rows = await q(
@@ -639,15 +632,8 @@ async function studentDetail(memberId, user) {
      WHERE ls.member_id=? ${scopeSql}`,
     [memberId, ...scopeP]
   );
-  const dist = await q(
-    `SELECT l.slot_date AS date, COUNT(*) AS count FROM lesson_students ls
-     JOIN lessons l ON l.id=ls.lesson_id
-     JOIN lesson_checkins ck ON ck.lesson_id=l.id
-     WHERE ls.member_id=? ${scopeSql} AND ck.type IN ('normal','makeup')
-     GROUP BY l.slot_date ORDER BY l.slot_date`,
-    [memberId, ...scopeP]
-  );
-  return { courses, agg: agg || {}, distribution: dist };
+  // 课次分布已统一到「上课记录」页：由 records 接口按同一筛选条件生成
+  return { courses, agg: agg || {} };
 }
 api.get('/api/admin/members/:id/detail', authenticate, requireRole('admin'), async (req, res) => {
   res.json(await studentDetail(req.params.id, req.user));
@@ -715,7 +701,7 @@ api.put('/api/admin/members/:id/password', authenticate, requireRole('admin'), a
   }
 });
 
-// 删除学员：软删除（保留历史课节/打卡关系），同时停用登录账号
+// 删除学员：软删除（保留历史课次/打卡关系），同时停用登录账号
 api.delete('/api/admin/members/:id', authenticate, requireRole('admin'), async (req, res) => {
   const id = Number(req.params.id);
   const [m] = await q('SELECT id FROM members WHERE id=? AND status<>2', [id]);
@@ -725,7 +711,7 @@ api.delete('/api/admin/members/:id', authenticate, requireRole('admin'), async (
     await conn.beginTransaction();
     await conn.query('UPDATE members SET status=2, openid=NULL WHERE id=?', [id]);
     await conn.query("UPDATE admin_users SET password=CONCAT('!',password) WHERE member_id=? AND role='student'", [id]);
-    // 删除后不再占用未来课节
+    // 删除后不再占用未来课次
     await conn.query(
       `DELETE ls FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
        WHERE ls.member_id=? AND l.slot_date>=CURDATE()`, [id]
@@ -1036,7 +1022,7 @@ api.get('/api/admin/stats', authenticate, requireRole('admin'), async (req, res)
 
 api.get('/api/admin/charts', authenticate, requireRole('admin'), async (req, res) => {
   const dates = lastNDates(14);
-  // 预约趋势：lesson_students 关联 lessons 取课节日期
+  // 预约趋势：lesson_students 关联 lessons 取课次日期
   const bkRows = await q(
     `SELECT l.slot_date, COUNT(*) c FROM lesson_students ls
      JOIN lessons l ON l.id=ls.lesson_id
@@ -1525,7 +1511,7 @@ api.get('/api/app/student/overview', authenticate, requireRole('student'), async
   res.json({
     ...(p || {}), upcoming: b.c, records: r.c,
     enrolled: Number(e.approved || 0), pendingEnroll: Number(e.pending || 0),
-    // 对外统一课节数；小时字段保留仅供教师总体时长统计
+    // 对外统一课次数；小时字段保留仅供教师总体时长统计
     lessonsDone: Number(h.used || 0),
     lessonsUpcoming: Math.max(Number(h.total || 0) - Number(h.used || 0), 0),
     lessonsTotal: Number(h.total || 0),
@@ -1573,7 +1559,7 @@ api.get('/api/app/slots', authenticate, requireRole('student'), async (req, res)
   res.json(byDate);
 });
 
-// 学生提交预约申请：支持一次选择同一课程的多个课节；提交后为「预约中(status=1)」，教师审核通过才生效。
+// 学生提交预约申请：支持一次选择同一课程的多个课次；提交后为「预约中(status=1)」，教师审核通过才生效。
 api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, res) => {
   const b = req.body || {};
   const { courseId, teacherId, remark } = b;
@@ -1582,7 +1568,7 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
     ? [...new Set(b.lessonIds.map(Number).filter(Boolean))]
     : [];
   if (!teacherId) return res.status(400).json({ error: '缺少必要参数' });
-  if (!lessonIds.length && (!b.slotDate || !b.startTime)) return res.status(400).json({ error: '请先选择至少一个课节' });
+  if (!lessonIds.length && (!b.slotDate || !b.startTime)) return res.status(400).json({ error: '请先选择至少一个课次' });
   const [course] = await q('SELECT id,title,duration_min,teacher_id,status FROM courses WHERE id=?', [courseId]);
   if (!course || course.status !== 1) return res.status(400).json({ error: '课程未上架或不存在' });
   const [teacher] = await q('SELECT id,status FROM teachers WHERE id=?', [teacherId]);
@@ -1606,16 +1592,16 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
       );
       if (rows.length !== lessonIds.length) {
         await conn.rollback();
-        return res.status(409).json({ error: '部分课节不存在或不属于该教师' });
+        return res.status(409).json({ error: '部分课次不存在或不属于该教师' });
       }
       for (const l of rows) {
         if (l.lesson_status !== 'normal' || !l.course_id || String(l.course_id) !== String(courseId)) {
           await conn.rollback();
-          return res.status(409).json({ error: '所选课节不属于该课程或暂不可预约' });
+          return res.status(409).json({ error: '所选课次不属于该课程或暂不可预约' });
         }
         if (l.slot_date < todayStr()) {
           await conn.rollback();
-          return res.status(409).json({ error: '不能预约已过去的课节' });
+          return res.status(409).json({ error: '不能预约已过去的课次' });
         }
         targets.push(l);
       }
@@ -1650,7 +1636,7 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
       );
       if (taken.length) {
         await conn.rollback();
-        return res.status(409).json({ error: `${l.slot_date} ${hhmm(l.start_time)} 的课节已被占用` });
+        return res.status(409).json({ error: `${l.slot_date} ${hhmm(l.start_time)} 的课次已被占用` });
       }
       await conn.query(
         'INSERT INTO lesson_students (lesson_id, member_id, status) VALUES (?,?,1)', [l.id, req.user.memberId]
@@ -1659,7 +1645,7 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
     }
     await conn.query(
       `INSERT INTO messages (member_id,type,title,content,related_id) VALUES (?,'booking_pending','预约申请已提交',?,?)`,
-      [req.user.memberId, `您提交的「${course.title}」${created.length} 个课节预约申请已提交，等待教师审核。`, targets[0].id]
+      [req.user.memberId, `您提交的「${course.title}」${created.length} 个课次预约申请已提交，等待教师审核。`, targets[0].id]
     );
     await conn.commit();
     res.json({ ok: true, pending: true, bookings: created, bookingId: targets[0].id });
@@ -1671,7 +1657,7 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
   }
 });
 
-// 我的预约：只展示审核通过（status=2）的课节
+// 我的预约：只展示审核通过（status=2）的课次
 api.get('/api/app/bookings', authenticate, requireRole('student'), async (req, res) => {
   const rows = await q(
     `${LESSON_SELECT}
@@ -2022,7 +2008,7 @@ api.post('/api/app/teacher/slots/reset', authenticate, requireRole('teacher', 'a
         `SELECT ls.member_id, l.id, l.slot_date, l.start_time
          FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id WHERE l.id IN (?)`, [ids]
       );
-      // 回滚已计入的课节台账，避免重置后课节残留
+      // 回滚已计入的课次台账，避免重置后课次残留
       const [counted] = await conn.query(
         `SELECT l.id AS lesson_id, l.course_id, ls.member_id,
                 ROUND(TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600,2) AS hrs
@@ -2387,7 +2373,7 @@ api.get('/api/app/teacher/bookings', authenticate, requireRole('teacher'), async
   })));
 });
 
-// 教师审核预约申请：通过(status=2)或拒绝(status=3)，仅本人课节
+// 教师审核预约申请：通过(status=2)或拒绝(status=3)，仅本人课次
 api.post('/api/app/teacher/bookings/:lessonId/review', authenticate, requireRole('teacher'), async (req, res) => {
   const lessonId = Number(req.params.lessonId);
   const memberId = Number(req.body?.memberId);
@@ -2401,7 +2387,7 @@ api.post('/api/app/teacher/bookings/:lessonId/review', authenticate, requireRole
     const [rows] = await conn.query(
       'SELECT id FROM lessons WHERE id=? AND teacher_id=? FOR UPDATE', [lessonId, req.user.teacherId]
     );
-    if (!rows.length) { await conn.rollback(); return res.status(403).json({ error: '只能审核本人课节的预约' }); }
+    if (!rows.length) { await conn.rollback(); return res.status(403).json({ error: '只能审核本人课次的预约' }); }
     const [mine] = await conn.query(
       'SELECT status FROM lesson_students WHERE lesson_id=? AND member_id=? FOR UPDATE', [lessonId, memberId]
     );
@@ -2414,7 +2400,7 @@ api.post('/api/app/teacher/bookings/:lessonId/review', authenticate, requireRole
       const [taken] = await conn.query(
         'SELECT 1 FROM lesson_students WHERE lesson_id=? AND member_id<>? AND status=2 LIMIT 1', [lessonId, memberId]
       );
-      if (taken.length) { await conn.rollback(); return res.status(409).json({ error: '该课节已有确认的预约' }); }
+      if (taken.length) { await conn.rollback(); return res.status(409).json({ error: '该课次已有确认的预约' }); }
     }
     await conn.query(
       'UPDATE lesson_students SET status=?, approved_at=? WHERE lesson_id=? AND member_id=?',

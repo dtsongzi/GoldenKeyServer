@@ -333,7 +333,7 @@ CREATE TABLE IF NOT EXISTS teachers (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
--- 课程（total_lessons = 报名默认总课节数；hours = 课程总时长，仅供教师总体时长统计）
+-- 课程（total_lessons = 报名默认总课次数；hours = 课程总时长，仅供教师总体时长统计）
 CREATE TABLE IF NOT EXISTS courses (
   id INT PRIMARY KEY AUTO_INCREMENT,
   title VARCHAR(120) NOT NULL,
@@ -342,7 +342,7 @@ CREATE TABLE IF NOT EXISTS courses (
   cover_image LONGTEXT COMMENT '课程封面，base64 data URL',
   price DECIMAL(10,2) DEFAULT 0,
   duration_min INT DEFAULT 60,
-  total_lessons INT NOT NULL DEFAULT 0 COMMENT '课程默认总课节数（与学期无关）',
+  total_lessons INT NOT NULL DEFAULT 0 COMMENT '课程默认总课次数（与学期无关）',
   hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '课程总时长（小时，仅教师总体时长统计用）',
   teacher_id INT,
   status TINYINT DEFAULT 1 COMMENT '1上架 0下架',
@@ -520,21 +520,21 @@ CREATE TABLE IF NOT EXISTS semesters (
   KEY idx_dates (start_date, end_date)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='学期';
 
--- 学生课程课节台账（每学生每门课一条，与学期无关）
--- total_lessons/used_lessons 为对外口径的课节数；total_hours/used_hours 仅供教师总体时长统计
+-- 学生课程课次台账（每学生每门课一条，与学期无关）
+-- total_lessons/used_lessons 为对外口径的课次数；total_hours/used_hours 仅供教师总体时长统计
 CREATE TABLE IF NOT EXISTS student_course_hours (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   member_id INT NOT NULL COMMENT '学员',
   course_id INT NOT NULL COMMENT '课程',
-  total_lessons INT NOT NULL DEFAULT 0 COMMENT '总课节数',
-  used_lessons INT NOT NULL DEFAULT 0 COMMENT '已上课节数',
+  total_lessons INT NOT NULL DEFAULT 0 COMMENT '总课次数',
+  used_lessons INT NOT NULL DEFAULT 0 COMMENT '已上课次数',
   total_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '总时长（小时，仅教师统计用）',
   used_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '已上时长（小时，仅教师统计用）',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   UNIQUE KEY uk_member_course (member_id, course_id),
   KEY idx_member (member_id)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='学生课程课节台账（与学期无关）';
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='学生课程课次台账（与学期无关）';
 
 -- 会员消息
 CREATE TABLE IF NOT EXISTS messages (
