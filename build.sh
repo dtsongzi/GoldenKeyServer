@@ -14,7 +14,8 @@ cp "$ROOT/package.json" "$ROOT/package-lock.json" "$DIST/"
 # server-setup.sh 是服务器前置部署用的，不进运行时产物：
 #   由运维在服务器上单独执行它（建表 DDL 已内联在脚本里，无需任何 .sql 文件）。
 # 运行时代码无增量迁移脚本（开发阶段统一由前置脚本从零重建）。
-for f in server.js db.js auth.js lessons.js admin-teachers.js checkins.js semesters.js error-logs.js; do
+# backup.sh 随产物下发到部署目录，便于服务器直接配 cron 做单库备份。
+for f in server.js db.js auth.js lessons.js admin-teachers.js checkins.js semesters.js error-logs.js backup.sh; do
   [ -f "$ROOT/$f" ] && cp "$ROOT/$f" "$DIST/"
 done
 
