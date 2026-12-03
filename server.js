@@ -1544,7 +1544,8 @@ api.get('/api/app/bookings', authenticate, requireRole('student'), async (req, r
   const rows = await q(
     `SELECT l.id, l.slot_date, l.start_time, l.end_time, l.course_id,
             COALESCE(l.title, c.title) AS title, t.name AS teacher_name, cr.name AS classroom_name,
-            ls.status AS booking_status
+            ls.status AS booking_status,
+            EXISTS(SELECT 1 FROM lesson_checkins ck WHERE ck.lesson_id=l.id AND ck.type IN ('normal','makeup')) AS checked_in
      FROM lesson_students ls
      JOIN lessons l ON l.id=ls.lesson_id
      LEFT JOIN courses c ON c.id=l.course_id
@@ -1557,13 +1558,15 @@ api.get('/api/app/bookings', authenticate, requireRole('student'), async (req, r
   const today = todayStr();
   res.json(rows.map((r) => {
     const status = Number(r.booking_status);
+    // 已打卡（正常/补打卡）的课次视为已完成：不能取消，否则课时台账与上课记录会错乱
+    const done = Number(r.checked_in) > 0;
     return {
       id: r.id, slot_date: r.slot_date, start_time: normLessonTime(r.start_time), end_time: normLessonTime(r.end_time),
       course_title: r.title, course_id: r.course_id, duration_min: null, cover_image: null,
       teacher_name: r.teacher_name, teacher_avatar: null, classroom_name: r.classroom_name,
-      status, startText: hhmm(r.start_time), endText: hhmm(r.end_time),
-      statusText: status === 1 ? '预约中' : '预约成功',
-      canCancel: r.slot_date >= today,
+      status, checked_in: done, startText: hhmm(r.start_time), endText: hhmm(r.end_time),
+      statusText: done ? '已完成' : status === 1 ? '预约中' : '预约成功',
+      canCancel: r.slot_date >= today && !done,
     };
   }));
 });
@@ -1609,6 +1612,18 @@ api.post('/api/app/bookings/:id/cancel', authenticate, requireRole('student'), a
       [l.id, req.user.memberId]
     );
     if (!mine.length) { await conn.rollback(); return res.status(403).json({ error: '只能取消自己的预约' }); }
+    // 服务端硬校验：前端 canCancel 只是展示层，直接调接口同样不能取消已打卡/已过期的课次
+    const [checked] = await conn.query(
+      "SELECT 1 FROM lesson_checkins WHERE lesson_id=? AND type IN ('normal','makeup') LIMIT 1", [l.id]
+    );
+    if (checked.length) {
+      await conn.rollback();
+      return res.status(400).json({ error: '课程已完成打卡，不能取消预约' });
+    }
+    if (l.slot_date < todayStr()) {
+      await conn.rollback();
+      return res.status(400).json({ error: '课程日期已过，不能取消预约' });
+    }
     await conn.query('DELETE FROM lesson_students WHERE lesson_id=? AND member_id=?', [l.id, req.user.memberId]);
     await conn.query(
       `INSERT INTO messages (member_id,type,title,content,related_id) VALUES (?,'booking_cancel','预约已取消',?,?)`,
