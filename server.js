@@ -1538,21 +1538,34 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
 });
 
 // 我的预约：只展示审核通过（status=2）的课次
+// 「我的预约」同时展示预约成功(status=2)与预约中(status=1)：
+// 提交申请后 lesson_students.status=1，旧接口只查 status=2，学生跳过来看到 0 条。
 api.get('/api/app/bookings', authenticate, requireRole('student'), async (req, res) => {
   const rows = await q(
-    `${LESSON_SELECT}
-     JOIN lesson_students ls ON ls.lesson_id=l.id AND ls.member_id=? AND ls.status=2
+    `SELECT l.id, l.slot_date, l.start_time, l.end_time, l.course_id,
+            COALESCE(l.title, c.title) AS title, t.name AS teacher_name, cr.name AS classroom_name,
+            ls.status AS booking_status
+     FROM lesson_students ls
+     JOIN lessons l ON l.id=ls.lesson_id
+     LEFT JOIN courses c ON c.id=l.course_id
+     LEFT JOIN teachers t ON t.id=l.teacher_id
+     LEFT JOIN classrooms cr ON cr.id=l.classroom_id
+     WHERE ls.member_id=? AND ls.status IN (1,2)
      ORDER BY l.slot_date DESC,l.start_time DESC`,
     [req.user.memberId]
   );
   const today = todayStr();
-  res.json(rows.map((r) => ({
-    id: r.id, slot_date: r.slot_date, start_time: normLessonTime(r.start_time), end_time: normLessonTime(r.end_time),
-    course_title: r.title, course_id: r.course_id, duration_min: null, cover_image: null,
-    teacher_name: r.teacher_name, teacher_avatar: null, classroom_name: r.classroom_name,
-    status: 2, startText: hhmm(r.start_time), endText: hhmm(r.end_time),
-    statusText: '预约成功', canCancel: r.slot_date >= today,
-  })));
+  res.json(rows.map((r) => {
+    const status = Number(r.booking_status);
+    return {
+      id: r.id, slot_date: r.slot_date, start_time: normLessonTime(r.start_time), end_time: normLessonTime(r.end_time),
+      course_title: r.title, course_id: r.course_id, duration_min: null, cover_image: null,
+      teacher_name: r.teacher_name, teacher_avatar: null, classroom_name: r.classroom_name,
+      status, startText: hhmm(r.start_time), endText: hhmm(r.end_time),
+      statusText: status === 1 ? '预约中' : '预约成功',
+      canCancel: r.slot_date >= today,
+    };
+  }));
 });
 
 // 我的预约申请：预约中(1) / 未通过(3) 都返回，且如实回传 status 与文案，避免把「已拒绝」误标为「预约中」。
