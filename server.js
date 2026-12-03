@@ -1840,7 +1840,7 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
       : null;
     normalized.push({
       id: Number(s.id) || 0,   // 已创建课次带原 id：改时间时据此原地更新，而不是删旧建新
-      date, st, en, cid, roomId: Number(val(s, 'classroom_id', 'classroomId')) || 0,
+      date, st, en, cid, roomId: Number(s.classroom_id) || 0,
       students, title: s.title || null, remark: s.remark || null,
       status: s.lesson_status || s.status || 'normal',
     });
