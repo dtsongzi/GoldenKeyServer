@@ -1645,17 +1645,19 @@ api.get('/api/app/teacher/overview', authenticate, requireRole('teacher'), async
   res.json(await teacherOverviewStats(req.user.teacherId));
 });
 
-// 教师只能看到自己名下、且已经上架的课程；管理员可指定 teacherId 代看
+// 教师本人可见名下全部课程（含待审核/未通过），便于在「我的课程」跟踪申请状态；
+// 管理员指定 teacherId 代看时仍只取已上架课程，避免管理视图被申请单污染。
 api.get('/api/app/teacher/courses', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, async (req, res) => {
   const tid = await teacherScope(req, req.query.teacherId);
   if (!tid) return res.json([]);
+  const onlyPublished = req.user.role !== 'teacher';
   const rows = await q(
     `SELECT c.id,c.title,c.category,c.description,c.cover_image,c.duration_min,c.total_lessons,c.hours,c.status,c.teacher_id,
             t.name AS teacher_name,
             (SELECT COUNT(*) FROM lessons l WHERE l.course_id=c.id AND l.lesson_status='normal' AND l.slot_date>=CURDATE()) AS open_slots,
             (SELECT COUNT(*) FROM lessons l JOIN lesson_students ls ON ls.lesson_id=l.id WHERE l.course_id=c.id AND l.slot_date>=CURDATE()) AS upcoming
      FROM courses c LEFT JOIN teachers t ON c.teacher_id=t.id
-     WHERE c.status=1 AND c.teacher_id=? ORDER BY c.sort,c.id`,
+     WHERE c.teacher_id=? ${onlyPublished ? 'AND c.status=1' : ''} ORDER BY c.sort,c.id`,
     [tid]
   );
   res.json(rows);
@@ -2052,7 +2054,94 @@ api.get('/api/app/teacher/bookings', authenticate, requireRole('teacher'), async
   })));
 });
 
-// 教师审核预约申请：通过(status=2)或拒绝(status=3)，仅本人课次
+// ---------- 预约审核（网页端管理员/教师 + 小程序教师端共用） ----------
+// status：1 预约中（待审核） / 2 已确认 / 3 已拒绝。学员主动取消是直接删除名单行，不占 3。
+const BOOKING_STATUS_TEXT = { 1: '预约中', 2: '已确认', 3: '已拒绝' };
+
+async function listBookingRequests({ status, teacherId }) {
+  const where = ["ls.status IN (1,2,3)", "l.lesson_status='normal'"];
+  const p = [];
+  if (status !== undefined && status !== null && status !== '') { where.push('ls.status=?'); p.push(status); }
+  if (teacherId) { where.push('l.teacher_id=?'); p.push(teacherId); }
+  const rows = await q(
+    `SELECT ls.lesson_id AS id, ls.member_id, ls.status AS booking_status,
+            ls.requested_at, ls.approved_at,
+            DATE_FORMAT(ls.requested_at,'%Y-%m-%d %H:%i') AS requested_text,
+            DATE_FORMAT(ls.approved_at,'%Y-%m-%d %H:%i') AS approved_text,
+            l.slot_date, l.start_time, l.end_time, l.teacher_id,
+            COALESCE(l.title,c.title) AS course_title,
+            cr.name AS classroom_name, t.name AS teacher_name,
+            m.name AS member_name, m.phone AS member_phone, m.avatar AS member_avatar
+     FROM lesson_students ls
+     JOIN lessons l ON l.id=ls.lesson_id
+     LEFT JOIN courses c ON c.id=l.course_id
+     LEFT JOIN teachers t ON t.id=l.teacher_id
+     LEFT JOIN classrooms cr ON cr.id=l.classroom_id
+     LEFT JOIN members m ON m.id=ls.member_id
+     WHERE ${where.join(' AND ')}
+     ORDER BY FIELD(ls.status,1,2,3), l.slot_date DESC, l.start_time DESC, ls.lesson_id DESC`,
+    p
+  );
+  return rows.map((r) => ({
+    ...r,
+    status: Number(r.booking_status),
+    statusText: BOOKING_STATUS_TEXT[r.booking_status] || '未知',
+    startText: hhmm(r.start_time), endText: hhmm(r.end_time),
+  }));
+}
+
+// 通用审核：教师只能审本人课次，管理员可审全部；通过前校验该课次尚无其他已确认预约。
+async function reviewBookingRequest(lessonId, memberId, user, action, note) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const ownSql = user.role === 'teacher'
+      ? 'SELECT id FROM lessons WHERE id=? AND teacher_id=? FOR UPDATE'
+      : 'SELECT id FROM lessons WHERE id=? FOR UPDATE';
+    const ownParams = user.role === 'teacher' ? [lessonId, user.teacherId] : [lessonId];
+    const [rows] = await conn.query(ownSql, ownParams);
+    if (!rows.length) {
+      await conn.rollback();
+      const isTeacher = user.role === 'teacher';
+      return { error: isTeacher ? '只能审核本人课次的预约' : '课次不存在', code: isTeacher ? 403 : 404 };
+    }
+    const [mine] = await conn.query(
+      'SELECT status FROM lesson_students WHERE lesson_id=? AND member_id=? FOR UPDATE', [lessonId, memberId]
+    );
+    if (!mine.length || Number(mine[0].status) !== 1) {
+      await conn.rollback();
+      return { error: '预约申请不存在或已处理', code: 400 };
+    }
+    const status = action === 'approve' ? 2 : 3;
+    if (status === 2) {
+      const [taken] = await conn.query(
+        'SELECT 1 FROM lesson_students WHERE lesson_id=? AND member_id<>? AND status=2 LIMIT 1', [lessonId, memberId]
+      );
+      if (taken.length) { await conn.rollback(); return { error: '该课次已有确认的预约', code: 409 }; }
+    }
+    await conn.query(
+      'UPDATE lesson_students SET status=?, approved_at=? WHERE lesson_id=? AND member_id=?',
+      [status, status === 2 ? new Date() : null, lessonId, memberId]
+    );
+    const content = status === 2
+      ? '您的预约申请已通过审核，请准时到课。'
+      : `您的预约申请未通过审核${note ? '：' + note : ''}。`;
+    await conn.query(
+      `INSERT INTO messages (member_id,type,title,content,related_id) VALUES (?,?,?,?,?)`,
+      [memberId, status === 2 ? 'booking_success' : 'booking_cancel',
+       status === 2 ? '预约已通过' : '预约未通过', content, lessonId]
+    );
+    await conn.commit();
+    return { ok: true, status, statusText: BOOKING_STATUS_TEXT[status] };
+  } catch (e) {
+    await conn.rollback();
+    return { error: e.message, code: 500 };
+  } finally {
+    conn.release();
+  }
+}
+
+// 小程序教师端：沿用原接口，行为不变（不传备注）
 api.post('/api/app/teacher/bookings/:lessonId/review', authenticate, requireRole('teacher'), async (req, res) => {
   const lessonId = Number(req.params.lessonId);
   const memberId = Number(req.body?.memberId);
@@ -2060,45 +2149,46 @@ api.post('/api/app/teacher/bookings/:lessonId/review', authenticate, requireRole
   if (!lessonId || !memberId || !['approve', 'reject'].includes(action)) {
     return res.status(400).json({ error: '缺少必要参数' });
   }
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    const [rows] = await conn.query(
-      'SELECT id FROM lessons WHERE id=? AND teacher_id=? FOR UPDATE', [lessonId, req.user.teacherId]
-    );
-    if (!rows.length) { await conn.rollback(); return res.status(403).json({ error: '只能审核本人课次的预约' }); }
-    const [mine] = await conn.query(
-      'SELECT status FROM lesson_students WHERE lesson_id=? AND member_id=? FOR UPDATE', [lessonId, memberId]
-    );
-    if (!mine.length || Number(mine[0].status) !== 1) {
-      await conn.rollback();
-      return res.status(400).json({ error: '预约申请不存在或已处理' });
-    }
-    const status = action === 'approve' ? 2 : 3;
-    if (status === 2) {
-      const [taken] = await conn.query(
-        'SELECT 1 FROM lesson_students WHERE lesson_id=? AND member_id<>? AND status=2 LIMIT 1', [lessonId, memberId]
-      );
-      if (taken.length) { await conn.rollback(); return res.status(409).json({ error: '该课次已有确认的预约' }); }
-    }
-    await conn.query(
-      'UPDATE lesson_students SET status=?, approved_at=? WHERE lesson_id=? AND member_id=?',
-      [status, status === 2 ? new Date() : null, lessonId, memberId]
-    );
-    await conn.query(
-      `INSERT INTO messages (member_id,type,title,content,related_id) VALUES (?,?,?,?,?)`,
-      [memberId, status === 2 ? 'booking_success' : 'booking_cancel',
-       status === 2 ? '预约已通过' : '预约未通过',
-       status === 2 ? '您的预约申请已通过教师审核，请准时到课。' : '您的预约申请未通过教师审核。', lessonId]
-    );
-    await conn.commit();
-    res.json({ ok: true, status });
-  } catch (e) {
-    await conn.rollback();
-    res.status(500).json({ error: e.message });
-  } finally {
-    conn.release();
-  }
+  const r = await reviewBookingRequest(lessonId, memberId, req.user, action);
+  if (r.error) return res.status(r.code).json({ error: r.error });
+  res.json(r);
+});
+
+// 网页端管理员 / 教师：预约审核列表、统计、审核（与报名审核同页不同分区）
+api.get('/api/admin/bookings', authenticate, async (req, res) => {
+  if (!['admin', 'teacher'].includes(req.user.role)) return res.status(403).json({ error: '无权限' });
+  const teacherId = req.user.role === 'teacher' ? req.user.teacherId : (req.query.teacherId || null);
+  res.json(await listBookingRequests({ status: req.query.status, teacherId }));
+});
+
+api.get('/api/admin/bookings/stats', authenticate, async (req, res) => {
+  if (!['admin', 'teacher'].includes(req.user.role)) return res.status(403).json({ error: '无权限' });
+  const teacherId = req.user.role === 'teacher' ? req.user.teacherId : (req.query.teacherId || null);
+  const rows = await q(
+    `SELECT ls.status, COUNT(*) c
+     FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+     WHERE ls.status IN (1,2,3) AND l.lesson_status='normal'
+       ${teacherId ? 'AND l.teacher_id=?' : ''}
+     GROUP BY ls.status`,
+    teacherId ? [teacherId] : []
+  );
+  const out = { total: 0, pending: 0, approved: 0, rejected: 0 };
+  const key = { 1: 'pending', 2: 'approved', 3: 'rejected' };
+  rows.forEach((r) => { out[key[r.status]] = r.c; out.total += r.c; });
+  res.json(out);
+});
+
+api.put('/api/admin/bookings/:lessonId/review', authenticate, async (req, res) => {
+  if (!['admin', 'teacher'].includes(req.user.role)) return res.status(403).json({ error: '无权限' });
+  const lessonId = Number(req.params.lessonId);
+  const memberId = Number(req.body?.memberId);
+  const action = String(req.body?.action || '');
+  const note = String(req.body?.note || '').slice(0, 200);
+  if (!lessonId || !memberId || !['approve', 'reject'].includes(action))
+    return res.status(400).json({ error: '缺少必要参数或无效的审核操作' });
+  const r = await reviewBookingRequest(lessonId, memberId, req.user, action, note);
+  if (r.error) return res.status(r.code).json({ error: r.error });
+  res.json(r);
 });
 
 // ==================================================================

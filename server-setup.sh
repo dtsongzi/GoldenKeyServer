@@ -346,7 +346,7 @@ CREATE TABLE IF NOT EXISTS courses (
   total_lessons INT NOT NULL DEFAULT 0 COMMENT '课程默认总课次数（与学期无关）',
   hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '课程总时长（小时，仅教师总体时长统计用）',
   teacher_id INT,
-  status TINYINT DEFAULT 1 COMMENT '1上架 0下架',
+  status TINYINT DEFAULT 1 COMMENT '1上架 0下架/申请未通过 2教师申请待审核',
   sort INT DEFAULT 0,
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL
