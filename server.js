@@ -1565,7 +1565,7 @@ api.get('/api/app/bookings', authenticate, requireRole('student'), async (req, r
       course_title: r.title, course_id: r.course_id, duration_min: null, cover_image: null,
       teacher_name: r.teacher_name, teacher_avatar: null, classroom_name: r.classroom_name,
       status, checked_in: done, startText: hhmm(r.start_time), endText: hhmm(r.end_time),
-      statusText: done ? '已完成' : status === 1 ? '预约中' : '预约成功',
+      statusText: done ? '课程已完成' : status === 1 ? '预约中' : '预约成功',
       canCancel: r.slot_date >= today && !done,
     };
   }));
