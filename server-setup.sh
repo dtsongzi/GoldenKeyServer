@@ -381,61 +381,6 @@ CREATE TABLE IF NOT EXISTS classrooms (
   UNIQUE KEY uk_name (name)
 );
 
--- 遗留：可约时段（旧网格/旧预约接口兼容用）。统一课表数据源为 lessons + lesson_students，两端业务不再写入本表。
-CREATE TABLE IF NOT EXISTS availability (
-  id INT PRIMARY KEY AUTO_INCREMENT,
-  teacher_id INT,
-  course_id INT NULL COMMENT '关联课程；NULL=通用可约时段',
-  classroom_id INT NULL COMMENT '排课指定教室',
-  slot_date DATE NOT NULL,
-  start_time TIME NOT NULL,
-  end_time TIME NOT NULL,
-  status TINYINT DEFAULT 1 COMMENT '1可约 0已约/关闭',
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE KEY uniq_slot (teacher_id, slot_date, start_time),
-  KEY idx_avail_course (course_id),
-  KEY idx_avail_course_open (course_id, status, slot_date),
-  KEY idx_room_time (classroom_id, slot_date, start_time),
-  KEY idx_avail_status_date (status, slot_date),
-  FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL
-);
-
--- 预约
-CREATE TABLE IF NOT EXISTS bookings (
-  id INT PRIMARY KEY AUTO_INCREMENT,
-  member_id INT,
-  course_id INT,
-  teacher_id INT,
-  classroom_id INT NULL COMMENT '预约教室（随排课带入）',
-  slot_date DATE NOT NULL,
-  start_time TIME NOT NULL,
-  end_time TIME NOT NULL,
-  status TINYINT DEFAULT 1 COMMENT '1待确认 2已确认 3已取消 4已完成',
-  remark VARCHAR(255),
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  KEY idx_room_time (classroom_id, slot_date, start_time),
-  KEY idx_b_teacher_slot (teacher_id, slot_date, start_time, status),
-  KEY idx_b_member_date (member_id, slot_date),
-  FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL,
-  FOREIGN KEY (course_id) REFERENCES courses(id) ON DELETE SET NULL,
-  FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL
-);
-
--- 上课记录
-CREATE TABLE IF NOT EXISTS class_records (
-  id INT PRIMARY KEY AUTO_INCREMENT,
-  member_id INT,
-  course_id INT,
-  teacher_id INT,
-  classroom_id INT NULL COMMENT '上课教室',
-  class_date DATE NOT NULL,
-  start_time TIME NOT NULL,
-  end_time TIME NOT NULL,
-  status TINYINT DEFAULT 1 COMMENT '1已上课 0缺勤',
-  created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL
-);
-
 -- 课程报名与审核
 -- status: 0 待审核 / 1 已通过 / 2 已拒绝 / 3 已撤销
 CREATE TABLE IF NOT EXISTS enrollments (
@@ -457,7 +402,7 @@ CREATE TABLE IF NOT EXISTS enrollments (
   KEY idx_member_status (member_id, status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='课程报名与审核';
 
--- 排课课程实例（与 availability 独立）
+-- 排课课程实例
 CREATE TABLE IF NOT EXISTS lessons (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   series_id VARCHAR(40) NULL COMMENT '批量循环排课的系列ID，NULL=单次独立课',
@@ -511,7 +456,6 @@ CREATE TABLE IF NOT EXISTS lesson_checkins (
 CREATE TABLE IF NOT EXISTS semesters (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(80) NOT NULL COMMENT '学期完整名称，如 2026-2027学年上学期',
-  term TINYINT NOT NULL DEFAULT 1 COMMENT '历史字段，保留默认值兼容旧数据；新建学期不再使用',
   start_date DATE NOT NULL COMMENT '学期开始日期',
   end_date DATE NOT NULL COMMENT '学期结束日期',
   status TINYINT NOT NULL DEFAULT 1 COMMENT '1启用 0停用',

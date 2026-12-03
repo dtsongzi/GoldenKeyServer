@@ -1,7 +1,6 @@
 // ================= 排课管理：课程实例（lessons） =================
 // 全系统课表的唯一数据源：网页端与小程序端共用同一份 lessons + lesson_students。
 // 一节课 = 一位教师 + 一间教室 + 多位学生；学生名单存 lesson_students，学生预约/打卡/课时均基于此。
-// 旧 availability/bookings 表仅供遗留接口兼容，两端业务不再写入。
 import pool from './db.js';
 import { resolveSemesterSlot, rollbackLessonHoursBatch } from './semesters.js';
 
@@ -51,9 +50,6 @@ export async function setLessonStudents(conn, lessonId, ids) {
       [uniq.map((id) => [lessonId, id])]);
   }
 }
-// 兼容本模块内部原有命名
-const setStudents = setLessonStudents;
-
 // ---------- 查询 ----------
 const SELECT_LESSON = `
   SELECT l.id, l.series_id, l.source, l.semester_id, s.name AS semester_name,
@@ -166,7 +162,7 @@ async function insertLesson(conn, body, extra = {}) {
       body.remark || null, body.lesson_status || 'normal',
     ]
   );
-  await setStudents(conn, r.insertId, body.studentIds ?? body.student_ids);
+  await setLessonStudents(conn, r.insertId, body.student_ids);
   return r.insertId;
 }
 
@@ -267,7 +263,7 @@ export function mountLessons(app, { q, authenticate }) {
             numOrNull(l.teacher_id), numOrNull(l.classroom_id), l.slot_date,
             normTime(l.start_time), normTime(l.end_time), l.remark || null, l.lesson_status || 'normal']
         );
-        await setStudents(conn, id, l.studentIds ?? l.student_ids ?? (l.students || []).map((s) => s.id));
+        await setLessonStudents(conn, id, l.student_ids ?? []);
       }
       await conn.commit();
       res.json({ ok: true, restored: lessons.length });
@@ -325,12 +321,6 @@ export function mountLessons(app, { q, authenticate }) {
         await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
         await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ids]);
         await conn.query('DELETE FROM lessons WHERE id IN (?)', [ids]);
-      }
-      // 清理遗留可约时段，防止前端旧视图仍看到「课表残留」
-      if (teacherId) {
-        await conn.query(
-          'DELETE FROM availability WHERE teacher_id=? AND slot_date BETWEEN ? AND ?', [teacherId, from, to]
-        );
       }
       await conn.commit();
       res.json({ ok: true, deleted: ids.length, ids, from, to });
@@ -475,61 +465,6 @@ export function mountLessons(app, { q, authenticate }) {
     res.send('\uFEFF' + lines.join('\r\n'));
   });
 
-  // 修改整个系列（统一改字段；只允许修改传入的字段）
-  app.put(`${base}/series/:seriesId`, authenticate, teacherWriteOnly, async (req, res) => {
-    const { seriesId } = req.params;
-    const b = req.body || {};
-    const rows = await q('SELECT * FROM lessons WHERE series_id=?', [seriesId]);
-    if (!rows.length) return res.status(404).json({ error: '该系列没有课程' });
-    if (!rows.every((r) => checkOwner(req, r))) return res.status(403).json({ error: '只能修改自己名下的课程' });
-    if ((b.start_time || b.end_time) && !validRange(b.start_time || rows[0].start_time, b.end_time || rows[0].end_time)) {
-      return res.status(400).json({ error: '结束时间需晚于开始时间' });
-    }
-    if (req.user.role === 'teacher') delete b.teacher_id;
-    const sets = [], p = [];
-    const map = {
-      course_id: 'course_id', title: 'title', teacher_id: 'teacher_id', classroom_id: 'classroom_id',
-      start_time: 'start_time', end_time: 'end_time', remark: 'remark', lesson_status: 'lesson_status',
-    };
-    Object.keys(map).forEach((k) => {
-      if (b[k] === undefined) return;
-      sets.push(`${map[k]}=?`);
-      p.push(['start_time', 'end_time'].includes(k) ? normTime(b[k])
-        : ['course_id', 'teacher_id', 'classroom_id'].includes(k) ? numOrNull(b[k]) : b[k]);
-    });
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      if (sets.length) await conn.query(`UPDATE lessons SET ${sets.join(',')} WHERE series_id=?`, [...p, seriesId]);
-      if (b.studentIds ?? b.student_ids) {
-        const sids = b.studentIds ?? b.student_ids;
-        for (const r of rows) await setStudents(conn, r.id, sids);
-      }
-      await conn.commit();
-    } catch (e) { await conn.rollback(); throw e; }
-    finally { conn.release(); }
-    res.json({ ok: true, updated: rows.length, ids: rows.map((r) => r.id) });
-  });
-
-  // 删除整个系列
-  app.delete(`${base}/series/:seriesId`, authenticate, teacherWriteOnly, async (req, res) => {
-    const rows = await q('SELECT id,teacher_id FROM lessons WHERE series_id=?', [req.params.seriesId]);
-    if (!rows.length) return res.json({ ok: true, deleted: 0 });
-    if (!rows.every((r) => checkOwner(req, r))) return res.status(403).json({ error: '只能删除自己名下的课程' });
-    const ids = rows.map((r) => r.id);
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      await rollbackLessonHoursBatch(ids, conn);
-      await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
-      await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ids]);
-      await conn.query('DELETE FROM lessons WHERE id IN (?)', [ids]);
-      await conn.commit();
-    } catch (e) { await conn.rollback(); throw e; }
-    finally { conn.release(); }
-    res.json({ ok: true, deleted: ids.length, ids });
-  });
-
   // 复制单节（右键菜单）
   app.post(`${base}/:id/duplicate`, authenticate, teacherWriteOnly, async (req, res) => {
     const [row] = await q('SELECT * FROM lessons WHERE id=?', [req.params.id]);
@@ -547,7 +482,7 @@ export function mountLessons(app, { q, authenticate }) {
     res.json({ ok: true, id });
   });
 
-  // 修改单节；属于系列时默认脱离系列变成独立单次课（scope=series 走上面的系列接口）
+  // 修改单节；属于系列时默认脱离系列变成独立单次课
   app.put(`${base}/:id`, authenticate, teacherWriteOnly, async (req, res) => {
     const [row] = await q('SELECT * FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
@@ -603,7 +538,7 @@ export function mountLessons(app, { q, authenticate }) {
     try {
       await conn.beginTransaction();
       if (sets.length) await conn.query(`UPDATE lessons SET ${sets.join(',')} WHERE id=?`, [...p, row.id]);
-      if (b.studentIds ?? b.student_ids) await setStudents(conn, row.id, b.studentIds ?? b.student_ids);
+      if (b.student_ids) await setLessonStudents(conn, row.id, b.student_ids);
       await conn.commit();
     } catch (e) { await conn.rollback(); throw e; }
     finally { conn.release(); }

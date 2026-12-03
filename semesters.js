@@ -167,7 +167,6 @@ export function mountSemesters(api, { authenticate, requireRole }) {
   api.post('/api/admin/semesters', ...adminOnly, async (req, res) => {
     const b = req.body || {};
     // 学期名称由管理员完整录入，不再拆成「学期名 + 上/下学期」两个字段。
-    // 库里的 term 列保留默认值仅为兼容旧数据，新数据不再写入/依赖它（不做迁移）。
     const name = String(b.name || '').trim();
     if (!name) return res.status(400).json({ error: '请填写学期名称' });
     if (!dateOk(b.start_date) || !dateOk(b.end_date)) return res.status(400).json({ error: '请选择有效的起止日期' });

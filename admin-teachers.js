@@ -189,7 +189,7 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
     res.json({ ok: true });
   });
 
-  // 删除：被课程/课次/预约引用过的只允许停用（status=0），避免历史数据悬空
+  // 删除：被课程/课次引用过的只允许停用（status=0），避免历史数据悬空
   api.delete(`${base}/:id`, ...only, async (req, res) => {
     const id = Number(req.params.id);
     const [t] = await q('SELECT id,name FROM teachers WHERE id=?', [id]);
@@ -197,18 +197,15 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
 
     const [used] = await q(
       `SELECT (SELECT COUNT(*) FROM courses WHERE teacher_id=?) c,
-              (SELECT COUNT(*) FROM lessons WHERE teacher_id=?) l,
-              (SELECT COUNT(*) FROM bookings WHERE teacher_id=?) b,
-              (SELECT COUNT(*) FROM availability WHERE teacher_id=?) a,
-              (SELECT COUNT(*) FROM class_records WHERE teacher_id=?) r`,
-      [id, id, id, id, id]
+              (SELECT COUNT(*) FROM lessons WHERE teacher_id=?) l`,
+      [id, id]
     );
     // q() 返回的就是行数组，第一行已经是对象，别再取 [0]
     const u = used || {};
-    const total = Number(u.c || 0) + Number(u.l || 0) + Number(u.b || 0) + Number(u.a || 0) + Number(u.r || 0);
+    const total = Number(u.c || 0) + Number(u.l || 0);
     if (total > 0) {
       return res.status(409).json({
-        error: `该教师已有课程/课次/预约数据（${total} 条），不能删除，请改为「停用」`,
+        error: `该教师已有课程/课次数据（${total} 条），不能删除，请改为「停用」`,
       });
     }
 
@@ -228,14 +225,15 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
   });
 
   // 教师本人：查看 / 修改自己的资料（网页侧边栏头像弹窗 + 小程序「我的」共用）
-  // photos 历史可能是单张 data URL 或 JSON 数组，统一转成数组返回，便于两端直接渲染。
+  // photos 是 JSON 数组字符串，统一转成数组返回，便于两端直接渲染。
   const photosArray = (raw) => {
     if (!raw) return [];
     try {
       const arr = JSON.parse(raw);
-      if (Array.isArray(arr)) return arr;
-    } catch { /* 兼容历史单张 data URL */ }
-    return String(raw).indexOf('data:image/') === 0 ? [String(raw)] : [];
+      return Array.isArray(arr) ? arr.filter((x) => !!x) : [];
+    } catch {
+      return [];
+    }
   };
   api.get('/api/teacher/profile', authenticate, async (req, res) => {
     if (req.user.role !== 'teacher' || !req.user.teacherId) return res.status(403).json({ error: '仅教师可访问' });

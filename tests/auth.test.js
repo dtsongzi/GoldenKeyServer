@@ -2,7 +2,7 @@
 // 不依赖数据库，可直接 CI 跑。覆盖 P0「密码明文」修复的正确性。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { hashPassword, verifyPassword, isHashed, upgradePassword } from '../auth.js';
+import { hashPassword, verifyPassword, isHashed } from '../auth.js';
 
 test('hashPassword 产出 scrypt 格式且每次盐不同', () => {
   const a = hashPassword('123456');
@@ -21,18 +21,18 @@ test('verifyPassword 正确/错误密码', () => {
   assert.equal(verifyPassword('myp@ssw0rd', h), false, '大小写敏感');
 });
 
-test('verifyPassword 兼容历史明文，且不把明文当哈希', () => {
+test('verifyPassword 不再兼容历史明文', () => {
   assert.equal(isHashed('plain123'), false);
-  assert.equal(verifyPassword('plain123', 'plain123'), true);
+  assert.equal(verifyPassword('plain123', 'plain123'), false);
   assert.equal(verifyPassword('wrong', 'plain123'), false);
 });
 
-test('upgradePassword 仅对明文返回新哈希，对已哈希返回 null', () => {
-  const h = hashPassword('abc123');
-  assert.equal(upgradePassword('abc123', h), null);
-  const up = upgradePassword('abc123', 'abc123');
-  assert.ok(isHashed(up));
-  assert.equal(verifyPassword('abc123', up), true);
+test('isHashed 只认 scrypt$ 前缀', () => {
+  assert.equal(isHashed(hashPassword('abc123')), true);
+  assert.equal(isHashed('abc123'), false);
+  assert.equal(isHashed(''), false);
+  assert.equal(isHashed(null), false);
+  assert.equal(isHashed(123), false);
 });
 
 test('损坏的哈希不会误判通过', () => {
