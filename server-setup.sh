@@ -548,9 +548,11 @@ ALTER TABLE admin_users
 SQL
 
   # 管理员账号（系统可登录的最低要求，不属于演示数据）
-  # P0 修复：初始密码以 scrypt 哈希入库，不再明文存储。用应用自带 auth.js 生成哈希，无新依赖。
+  # 初始密码以 scrypt 哈希入库（格式与 auth.js 的 hashPassword 完全一致）。
+  # 哈希直接用 Node 内置 crypto 内联生成：本脚本通过 scp 单独传到服务器 /tmp，
+  # 所在目录未必有 auth.js，默认 cwd（如 /opt/goldenkeyScript）更没有，不能依赖相对路径 import。
   [[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(gen_pwd)"
-  ADMIN_HASH="$(node -e "import('./auth.js').then(m=>process.stdout.write(m.hashPassword(process.argv[1])))" "$ADMIN_PASSWORD")"
+  ADMIN_HASH="$(node -e 'const c=require("node:crypto");const s=c.randomBytes(16);const h=c.scryptSync(String(process.argv[1]||""),s,32);process.stdout.write("scrypt$"+s.toString("hex")+"$"+h.toString("hex"))' "$ADMIN_PASSWORD")"
   mysql "${APP_CONN[@]}" "$DB_NAME" -e \
     "INSERT INTO admin_users (username, password, role) VALUES ($(sql_quote "$ADMIN_USERNAME"), $(sql_quote "$ADMIN_HASH"), 'admin')"
 
