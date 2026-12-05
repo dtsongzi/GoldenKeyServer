@@ -136,11 +136,12 @@ async function notifyLessonCheckin(lessonId, memberIds) {
          WHERE member_id=? AND course_id=?`, [memberId, l.course_id]
       );
       const row = h[0] || {};
+      const usedText = String(Math.max(Number(row.used_lessons || 0), 0));
       const remainingText = Number(row.unlimited_lessons || 0) === 1
         ? '不限'
         : String(Math.max(Number(row.total_lessons || 0) - Number(row.used_lessons || 0), 0));
       await notifyCheckin([memberId], lessonId, {
-        course: l.title || '课程', time: timeText, teacher: l.teacher_name || '', remainingText,
+        course: l.title || '课程', time: timeText, teacher: l.teacher_name || '', usedText, remainingText,
       });
     }
   } catch { /* 通知失败不影响打卡结果 */ }

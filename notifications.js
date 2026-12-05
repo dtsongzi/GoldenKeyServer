@@ -132,14 +132,16 @@ export async function writeMessage(conn, memberId, type, title, content, related
 }
 
 // 教师打卡成功后调用（事务提交后）：给每位已确认学员写站内消息，并尝试发订阅消息。
-// remainingText 为「X 节」或「不限」，由调用方按学员台账算好。
+// usedText / remainingText 为「X 节」或「不限」，由调用方按学员台账扣课后的最新值算好。
 export async function notifyCheckin(memberIds, lessonId, ctx) {
   const ids = [...new Set((memberIds || []).map(Number).filter(Boolean))];
   const course = ctx.course || '课程';
   const time = ctx.time || '';
-  const detail = `${ctx.teacher ? ctx.teacher + ' 老师' : ''}${ctx.remainingText ? ' · 剩余 ' + ctx.remainingText : ''}`;
+  const hoursText = `已上 ${ctx.usedText || '—'} 节 / 剩余 ${ctx.remainingText || '—'}`;
+  // 微信模板 thing 字段有 20 字上限，detail 只放精简课时；完整内容走站内消息。
+  const detail = `${ctx.teacher ? ctx.teacher + ' 老师 · ' : ''}${hoursText}`.slice(0, 20);
   for (const memberId of ids) {
-    const content = `到课（消耗 1 节，剩余 ${ctx.remainingText || '—'}）\n课程：${course}\n上课时间：${time}${ctx.teacher ? '\n上课老师：' + ctx.teacher : ''}`;
+    const content = `到课（消耗 1 节）\n${hoursText}\n课程：${course}\n上课时间：${time}${ctx.teacher ? '\n上课老师：' + ctx.teacher : ''}`;
     await writeMessage(null, memberId, 'lesson_checkin', '学员考勤通知', content, lessonId);
     await sendSubscribe(memberId, lessonId, 'checkin', {
       course, time, detail, page: 'pages/records/records',
