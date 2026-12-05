@@ -99,8 +99,9 @@ export function configuredTemplates() {
 // 学生授权后记账：一次授权只够发一条。
 // lessonIds 非空 → 记到具体课次；为空 → 记通用额度（lesson_id=0），覆盖该学员后续所有课次。
 // 发送时优先扣课次专属额度，没有再扣通用额度；notification_log 仍保证每节课每种提醒只发一次。
-export async function grantQuota(memberId, lessonIds, templateIds) {
-  const ids = [...new Set((Array.isArray(templateIds) ? templateIds : []).map(String).filter(Boolean))];
+export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
+  // 注意：参数不能叫 templateIds，否则会遮蔽本文件的全局函数 templateIds()，导致下面 templateIds() 调用报 is not a function。
+  const ids = [...new Set((Array.isArray(acceptedTemplateIds) ? acceptedTemplateIds : []).map(String).filter(Boolean))];
   const lessons = [...new Set((Array.isArray(lessonIds) ? lessonIds : []).map(Number).filter(Boolean))];
   if (!memberId || !ids.length) return { granted: 0 };
   // 一个模板 ID 可对应多个 key（6h/2h 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
