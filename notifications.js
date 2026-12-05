@@ -17,22 +17,38 @@ function fieldMapping() {
   try { return JSON.parse(process.env.WX_TMPL_FIELDS || '{}'); } catch { return {}; }
 }
 
-// 默认字段名按常见模板约定：thing1=课程、time2=时间、thing3=详情。
-// 若模板关键字不同，在 WX_TMPL_FIELDS 里按 {"checkin":{"course":"thing1","time":"time2","detail":"thing3"}} 覆盖。
+// 模板字段映射由 WX_TMPL_FIELDS 按 key 配置，例如：
+// {"checkin":{"course":"thing5","duration":"thing2","detail":"thing4"},
+//  "remind6h":{"course":"thing21","time":"time19","place":"thing20","teacher":"thing22","detail":"thing4"}}
+// 语义字段：course 课程名 / time 上课时间 / place 地点 / teacher 教师 / duration 课程时长 / detail 备注或温馨提示。
+// thing* 限 20 字，time* / date* 保留原值（需符合微信时间格式）。
 function messageData(key, ctx) {
-  const defaults = { course: 'thing1', time: 'time2', detail: 'thing3' };
-  const map = { ...defaults, ...(fieldMapping()[key] || {}) };
+  const map = fieldMapping()[key] || {};
   const raw = {
-    course: String(ctx.course || '').slice(0, 20),
-    time: String(ctx.time || ''),
-    detail: String(ctx.detail || '').slice(0, 20),
+    course: ctx.course || '',
+    time: ctx.time || '',
+    place: ctx.place || '',
+    teacher: ctx.teacher || '',
+    duration: ctx.duration || '',
+    detail: ctx.detail || '',
   };
   const data = {};
   for (const [field, value] of Object.entries(raw)) {
     const fieldKey = map[field];
-    if (fieldKey && value) data[fieldKey] = { value };
+    if (!fieldKey || !value) continue;
+    const text = String(value);
+    data[fieldKey] = { value: /^(time|date)\d+$/.test(fieldKey) ? text : text.slice(0, 20) };
   }
   return data;
+}
+
+// 课程时长：courses.duration_min（每节分钟数）转人类可读文本，写入备注说明 / 学习时长。
+function durationText(minutes) {
+  const m = Math.max(0, Math.round(Number(minutes) || 0));
+  if (!m) return '';
+  if (m < 60) return `${m}分钟`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h}小时${r}分钟` : `${h}小时`;
 }
 
 let tokenCache = { token: '', expiresAt: 0 };
@@ -87,8 +103,14 @@ export async function grantQuota(memberId, lessonIds, templateIds) {
   const ids = [...new Set((Array.isArray(templateIds) ? templateIds : []).map(String).filter(Boolean))];
   const lessons = [...new Set((Array.isArray(lessonIds) ? lessonIds : []).map(Number).filter(Boolean))];
   if (!memberId || !ids.length) return { granted: 0 };
-  const byTemplate = Object.fromEntries(Object.entries(templateIds()).map(([k, v]) => [v, k]));
-  const keys = [...new Set(ids.map((id) => byTemplate[id]).filter((k) => TEMPLATE_KEYS.includes(k)))];
+  // 一个模板 ID 可对应多个 key（6h/2h 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
+  const byTemplate = new Map();
+  for (const [k, v] of Object.entries(templateIds())) {
+    if (!v) continue;
+    if (!byTemplate.has(v)) byTemplate.set(v, []);
+    byTemplate.get(v).push(k);
+  }
+  const keys = [...new Set(ids.flatMap((id) => byTemplate.get(id) || []).filter((k) => TEMPLATE_KEYS.includes(k)))];
   if (!keys.length) return { granted: 0 };
   const targets = lessons.length ? lessons : [0];
   const rows = [];
@@ -133,18 +155,20 @@ export async function writeMessage(conn, memberId, type, title, content, related
 
 // 教师打卡成功后调用（事务提交后）：给每位已确认学员写站内消息，并尝试发订阅消息。
 // usedText / remainingText 为「X 节」或「不限」，由调用方按学员台账扣课后的最新值算好。
+// 模板2（学习结束提醒）：课程名称=thing5 / 学习时长=thing2（课程时长）/ 温馨提示=thing4（已上 / 剩余课次）。
 export async function notifyCheckin(memberIds, lessonId, ctx) {
   const ids = [...new Set((memberIds || []).map(Number).filter(Boolean))];
   const course = ctx.course || '课程';
   const time = ctx.time || '';
   const hoursText = `已上 ${ctx.usedText || '—'} 节 / 剩余 ${ctx.remainingText || '—'}`;
-  // 微信模板 thing 字段有 20 字上限，detail 只放精简课时；完整内容走站内消息。
-  const detail = `${ctx.teacher ? ctx.teacher + ' 老师 · ' : ''}${hoursText}`.slice(0, 20);
+  const duration = durationText(ctx.durationMin);
+  // 微信 thing 字段 20 字上限：温馨提示只放精简课时，完整内容走站内消息。
+  const detail = hoursText.slice(0, 20);
   for (const memberId of ids) {
-    const content = `到课（消耗 1 节）\n${hoursText}\n课程：${course}\n上课时间：${time}${ctx.teacher ? '\n上课老师：' + ctx.teacher : ''}`;
+    const content = `到课（消耗 1 节）\n${hoursText}\n课程：${course}\n上课时间：${time}${duration ? '\n课程时长：' + duration : ''}${ctx.teacher ? '\n上课老师：' + ctx.teacher : ''}`;
     await writeMessage(null, memberId, 'lesson_checkin', '学员考勤通知', content, lessonId);
     await sendSubscribe(memberId, lessonId, 'checkin', {
-      course, time, detail, page: 'pages/records/records',
+      course, duration, detail, page: 'pages/records/records',
     });
   }
 }
@@ -203,11 +227,15 @@ async function sendReminder(row, key) {
   if (!ins.affectedRows) return;
   const timeText = `${row.slot_date} ${String(row.start_time || '').slice(0, 5)}`;
   const course = row.course_title || '课程';
-  const detail = `${row.teacher_name ? row.teacher_name + ' 老师 · ' : ''}${row.classroom_name || '地点待定'}`;
-  const hours = key === 'remind6h' ? 6 : 2;
-  const content = `您预约的「${course}」将于 ${timeText} 上课（${hours} 小时后）。${detail}，请准时到课。`;
+  const place = row.classroom_name || '地点待定';
+  const teacher = row.teacher_name || '';
+  const duration = durationText(row.duration_min);
+  const content = `您预约的「${course}」将于 ${timeText} 上课。${teacher ? teacher + ' 老师 · ' : ''}${place}${duration ? ' · ' + duration : ''}，请准时到课。`;
   await writeMessage(null, row.member_id, 'booking_reminder', '上课提醒', content, row.lesson_id);
-  await sendSubscribe(row.member_id, row.lesson_id, key, { course, time: timeText, detail, page: 'pages/bookings/bookings' });
+  // 6h / 2h 只是发送触发时机，不出现在模板内容中；备注说明放课程时长。
+  await sendSubscribe(row.member_id, row.lesson_id, key, {
+    course, time: timeText, place, teacher, duration, detail: duration, page: 'pages/bookings/bookings',
+  });
 }
 
 function scheduleReminder(row, key, delayMs) {
@@ -234,7 +262,7 @@ async function scanReminders() {
   const [rows] = await pool.query(
     `SELECT l.id AS lesson_id, l.slot_date, l.start_time,
             COALESCE(l.title,c.title) AS course_title, t.name AS teacher_name,
-            cr.name AS classroom_name, ls.member_id
+            cr.name AS classroom_name, c.duration_min, ls.member_id
      FROM lessons l
      JOIN lesson_students ls ON ls.lesson_id=l.id AND ls.status IN (1,2)
      LEFT JOIN courses c ON c.id=l.course_id

@@ -16,7 +16,7 @@ function todayStr() {
 }
 
 const SELECT_LESSON = `
-  SELECT l.id, l.course_id, COALESCE(l.title, c.title) AS title,
+  SELECT l.id, l.course_id, COALESCE(l.title, c.title) AS title, c.duration_min,
          l.teacher_id, t.name AS teacher_name, l.classroom_id, cr.name AS classroom_name,
          l.slot_date, l.start_time, l.end_time, l.lesson_status, l.remark, l.semester_id,
          ck.id AS checkin_id, ck.checked_at, ck.note AS checkin_note, ck.type AS checkin_raw_type,
@@ -141,7 +141,8 @@ async function notifyLessonCheckin(lessonId, memberIds) {
         ? '不限'
         : String(Math.max(Number(row.total_lessons || 0) - Number(row.used_lessons || 0), 0));
       await notifyCheckin([memberId], lessonId, {
-        course: l.title || '课程', time: timeText, teacher: l.teacher_name || '', usedText, remainingText,
+        course: l.title || '课程', time: timeText, teacher: l.teacher_name || '',
+        durationMin: l.duration_min, usedText, remainingText,
       });
     }
   } catch { /* 通知失败不影响打卡结果 */ }

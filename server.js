@@ -1726,7 +1726,13 @@ api.get('/api/app/records', authenticate, requireRole('student'), async (req, re
 
 // 小程序订阅消息：模板 ID 由服务端 env 下发，授权结果按课次记账；未配置模板时返回空数组。
 api.get('/api/app/subscribe/templates', authenticate, requireRole('student'), (req, res) => {
-  res.json(configuredTemplates());
+  // 6h/2h 共用日程提醒模板 ID，按 templateId 去重后下发，避免小程序授权接口收到重复 ID。
+  const seen = new Set();
+  res.json(configuredTemplates().filter((t) => {
+    if (seen.has(t.templateId)) return false;
+    seen.add(t.templateId);
+    return true;
+  }));
 });
 api.post('/api/app/subscribe/grant', authenticate, requireRole('student'), async (req, res) => {
   const lessonIds = Array.isArray(req.body?.lessonIds) ? req.body.lessonIds : [];
