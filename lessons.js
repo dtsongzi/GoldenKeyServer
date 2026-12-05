@@ -84,25 +84,21 @@ async function listLessons(req, { from, to, teacherId, classroomId, studentId, s
 }
 
 // ---------- 冲突检测 ----------
-// 资源互斥：同日期、时间重叠、(教师相同 或 教室相同) 视为冲突；学生不参与强约束。
+// 教师创建/排课时不再做教室互斥：同一教室可以被多个课次占用。
+// 仅保留同教师时间重叠提示；学生与教室均不参与强约束。
 function conflictKind(a, b) {
   if (a.slot_date !== b.slot_date) return null;
   if (!(minOf(a.start_time) < minOf(b.end_time) && minOf(b.start_time) < minOf(a.end_time))) return null;
   const sameTeacher = a.teacher_id != null && String(a.teacher_id) === String(b.teacher_id);
-  const sameRoom = a.classroom_id != null && String(a.classroom_id) === String(b.classroom_id);
-  if (sameTeacher && sameRoom) return 'both';
-  if (sameTeacher) return 'teacher';
-  if (sameRoom) return 'room';
-  return null;
+  return sameTeacher ? 'teacher' : null;
 }
 
-function describeConflict(kind, c, b) {
-  const who = kind === 'teacher' ? `教师「${b.teacher_name || '未指定'}」` : `教室「${b.classroom_name || '未指定'}」`;
+function describeConflict(c, b) {
   return {
     date: c.slot_date, week: weekOf(c.slot_date),
     time: `${normTime(c.start_time).slice(0, 5)}-${normTime(c.end_time).slice(0, 5)}`,
-    kind, typeText: kind === 'teacher' ? '教师时间冲突' : kind === 'room' ? '教室时间冲突' : '教师与教室均冲突',
-    detail: `${who}在 ${normTime(b.start_time).slice(0, 5)}-${normTime(b.end_time).slice(0, 5)} 已有「${b.title || '课程'}」`,
+    kind: 'teacher', typeText: '教师时间冲突',
+    detail: `教师「${b.teacher_name || '未指定'}」在 ${normTime(b.start_time).slice(0, 5)}-${normTime(b.end_time).slice(0, 5)} 已有「${b.title || '课程'}」`,
     withId: b.id, withTitle: b.title || '', withTeacher: b.teacher_name || '', withRoom: b.classroom_name || '',
     withTeacherId: b.teacher_id, candidateTeacherId: c.teacher_id,
     classroomId: c.classroom_id, classroomName: c.classroom_name || '',
@@ -115,13 +111,13 @@ function detectConflicts(candidates, existing, excludeIds = new Set()) {
   const poolRows = existing.filter((r) => !excludeIds.has(Number(r.id)));
   candidates.forEach((c, idx) => {
     poolRows.forEach((b) => {
-      const kind = conflictKind(c, b);
-      if (kind) out.push({ index: idx, ...describeConflict(kind, c, b) });
+      if (conflictKind(c, b)) out.push({ index: idx, ...describeConflict(c, b) });
     });
     // 同一批次内部互相冲突（跳过自身、跳过已判定与外部冲突的重复描述）
     for (let j = 0; j < idx; j++) {
-      const kind = conflictKind(c, candidates[j]);
-      if (kind) out.push({ index: idx, ...describeConflict(kind, c, { ...candidates[j], id: null, title: '同批次课程' }) });
+      if (conflictKind(c, candidates[j])) {
+        out.push({ index: idx, ...describeConflict(c, { ...candidates[j], id: null, title: '同批次课程' }) });
+      }
     }
   });
   return out;
@@ -136,15 +132,6 @@ async function existingInRange(from, to) {
      WHERE l.slot_date BETWEEN ? AND ?`,
     [from, to]
   ).then(([r]) => r);
-}
-
-// 仅返回「与他人冲突」的部分：同教师时段重叠视为本人冲突（可覆盖），
-// 其余（教室被其他教师占用、与其他教师时间重叠）只能提示，不可覆盖。
-async function otherTeacherConflicts(candidate, excludeId) {
-  const existing = await existingInRange(candidate.slot_date, candidate.slot_date);
-  const excl = new Set([Number(excludeId)].filter(Boolean));
-  return detectConflicts([candidate], existing, excl)
-    .filter((c) => String(c.withTeacherId) !== String(candidate.teacher_id));
 }
 
 // ---------- 写入 ----------
@@ -357,18 +344,7 @@ export function mountLessons(app, { q, authenticate }) {
     let id;
     try {
       await conn.beginTransaction();
-      // 他人冲突不可覆盖：直接拒绝，由前端提示更换教室或时间
-      const other = await otherTeacherConflicts({
-        slot_date: body.slot_date, start_time: normTime(body.start_time), end_time: normTime(body.end_time),
-        teacher_id: tid, classroom_id: numOrNull(body.classroom_id),
-      }, null);
-      if (other.length) {
-        await conn.rollback();
-        return res.status(409).json({
-          error: '该时段与其他教师的课程冲突，无法覆盖：' + other.map((c) => c.detail).join('；'),
-          conflicts: other,
-        });
-      }
+      // 教师创建课程不再做教室/时段冲突拦截；仅校验归属、学期与已打卡锁定。
       id = await insertLesson(conn, body);
       await conn.commit();
     } catch (e) { await conn.rollback(); throw e; }
@@ -413,24 +389,7 @@ export function mountLessons(app, { q, authenticate }) {
       }
     }
 
-    // 冲突预检：一次取覆盖范围内的课程，剔除本次要删除的 id，再批量比对「他人冲突」
-    const dates = prepared.map((p) => p.slot_date).filter(dateOk).sort();
-    if (dates.length) {
-      const candidates = prepared.map((p) => ({
-        slot_date: p.slot_date, start_time: normTime(p.start_time), end_time: normTime(p.end_time),
-        teacher_id: numOrNull(p.teacher_id), classroom_id: numOrNull(p.classroom_id), title: p.title || '当前课程',
-      }));
-      const existing = await existingInRange(dates[0], dates[dates.length - 1]);
-      const conflicts = detectConflicts(candidates, existing, new Set(removeIds))
-        .filter((c) => String(c.withTeacherId) !== String(candidates[c.index].teacher_id));
-      if (conflicts.length) {
-        return res.status(409).json({
-          error: '批量排课与其他教师的课程冲突：' + conflicts.slice(0, 3).map((c) => c.detail).join('；'),
-          conflicts: conflicts.slice(0, 20),
-        });
-      }
-    }
-
+    // 教师创建课程不再做教室/时段冲突拦截；批量排课只校验归属、学期与已打卡锁定。
     const conn = await pool.getConnection();
     const ids = [];
     try {
@@ -513,17 +472,7 @@ export function mountLessons(app, { q, authenticate }) {
       end_time: b.end_time || row.end_time,
       teacher_id: b.teacher_id !== undefined ? b.teacher_id : row.teacher_id,
     };
-    const effClassroom = b.classroom_id !== undefined ? numOrNull(b.classroom_id) : numOrNull(row.classroom_id);
-    const other = await otherTeacherConflicts({
-      slot_date: merged.slot_date, start_time: normTime(merged.start_time), end_time: normTime(merged.end_time),
-      teacher_id: merged.teacher_id, classroom_id: effClassroom,
-    }, row.id);
-    if (other.length) {
-      return res.status(409).json({
-        error: '该时段与其他教师的课程冲突，无法覆盖：' + other.map((c) => c.detail).join('；'),
-        conflicts: other,
-      });
-    }
+    // 教师编辑课程不再做教室/时段冲突拦截；只校验归属、学期与已打卡锁定。
     const err = validateLesson(merged);
     if (err) return res.status(400).json({ error: err });
     // 日期可能被拖动修改：重新校验学期范围，并固定 semester_id

@@ -2597,6 +2597,6 @@ ensureErrorLogsTable();
 ensureOpsTables();
 cleanupOpsTables();
 setInterval(cleanupOpsTables, 60 * 60 * 1000).unref();
-// 课前 6h/2h 提醒：进程内每小时扫描一次；无模板配置时仍写站内消息。
+// 课前 6h/2h 提醒：每小时扫描一次登记，到点由短定时器精确发送；过期不补发。无模板配置时仍写站内消息。
 startReminderScheduler();
 app.listen(PORT, () => console.log(`🎹 GoldenKey server on http://localhost:${PORT}${API_PREFIX}/api`));

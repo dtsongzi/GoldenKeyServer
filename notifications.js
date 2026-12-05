@@ -168,25 +168,67 @@ const pad = (n) => String(n).padStart(2, '0');
 const datePart = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const timePart = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
-// 每小时扫描一次：窗口取「当前时刻起的一小时」，覆盖所有落在下一小时内的提醒时刻。
-// 相邻窗口首尾相接，每个课次/学员/类型只会命中一次；最多提前 60 分钟发送，不会延迟到课后。
-// 用 slot_date + start_time 的范围条件代替 TIMESTAMP() 函数，便于命中 lessons.idx_date。
-async function scanReminders(key, hours) {
+const REMINDERS = [
+  { key: 'remind6h', hours: 6 },
+  { key: 'remind2h', hours: 2 },
+];
+const SCAN_INTERVAL_MS = 60 * 60 * 1000;
+const pending = new Map();
+
+// 课次 start_time 是本地时间字符串，必须按本地时区构造，避免服务器 UTC 时差 8 小时。
+function localStartMillis(row) {
+  const d = String(row.slot_date || '').split('-').map(Number);
+  const t = String(row.start_time || '').split(':').map(Number);
+  if (d.length !== 3 || t.length < 2 || d.some(Number.isNaN) || t.slice(0, 2).some(Number.isNaN)) return null;
+  return new Date(d[0], d[1] - 1, d[2], t[0], t[1], t[2] || 0).getTime();
+}
+
+// 真正发送：notification_log 的唯一键 (member_id, lesson_id, kind) 保证每节课每种提醒只发一次。
+async function sendReminder(row, key) {
+  const [ins] = await pool.query(
+    'INSERT IGNORE INTO notification_log (member_id,lesson_id,kind) VALUES (?,?,?)',
+    [row.member_id, row.lesson_id, key]
+  );
+  if (!ins.affectedRows) return;
+  const timeText = `${row.slot_date} ${String(row.start_time || '').slice(0, 5)}`;
+  const course = row.course_title || '课程';
+  const detail = `${row.teacher_name ? row.teacher_name + ' 老师 · ' : ''}${row.classroom_name || '地点待定'}`;
+  const hours = key === 'remind6h' ? 6 : 2;
+  const content = `您预约的「${course}」将于 ${timeText} 上课（${hours} 小时后）。${detail}，请准时到课。`;
+  await writeMessage(null, row.member_id, 'booking_reminder', '上课提醒', content, row.lesson_id);
+  await sendSubscribe(row.member_id, row.lesson_id, key, { course, time: timeText, detail, page: 'pages/bookings/bookings' });
+}
+
+function scheduleReminder(row, key, delayMs) {
+  const id = `${row.lesson_id}:${row.member_id}:${key}`;
+  if (pending.has(id)) return;
+  const timer = setTimeout(async () => {
+    pending.delete(id);
+    try { await sendReminder(row, key); } catch { /* 单次失败不影响其它提醒 */ }
+  }, delayMs);
+  timer.unref();
+  pending.set(id, timer);
+}
+
+// 每小时扫描一次，但查询只做「登记」：找出未来 7 小时内开课的课次，
+// 把其中发送时刻落在下一小时内的提醒交给短定时器，在课前精确的 6:00 / 2:00 发出。
+// 发送时刻已过（例如扫描时只剩半小时）则直接跳过，不补发、不骚扰。
+// slot_date + start_time 范围条件可命中 lessons.idx_date，不做全表扫描。
+async function scanReminders() {
   const now = Date.now();
-  const from = new Date(now + hours * 60 * 60000);
-  const to = new Date(now + (hours * 60 + 60) * 60000);
+  const from = new Date(now);
+  const to = new Date(now + 7 * 60 * 60 * 1000);
   const fromDate = datePart(from), fromTime = timePart(from);
   const toDate = datePart(to), toTime = timePart(to);
   const [rows] = await pool.query(
-    `SELECT l.id AS lesson_id, l.slot_date, l.start_time, l.course_id,
+    `SELECT l.id AS lesson_id, l.slot_date, l.start_time,
             COALESCE(l.title,c.title) AS course_title, t.name AS teacher_name,
-            cr.name AS classroom_name, ls.member_id, m.name AS member_name
+            cr.name AS classroom_name, ls.member_id
      FROM lessons l
      JOIN lesson_students ls ON ls.lesson_id=l.id AND ls.status IN (1,2)
      LEFT JOIN courses c ON c.id=l.course_id
      LEFT JOIN teachers t ON t.id=l.teacher_id
      LEFT JOIN classrooms cr ON cr.id=l.classroom_id
-     LEFT JOIN members m ON m.id=ls.member_id
      WHERE l.lesson_status='normal'
        AND l.slot_date BETWEEN ? AND ?
        AND (l.slot_date > ? OR (l.slot_date = ? AND l.start_time >= ?))
@@ -194,17 +236,13 @@ async function scanReminders(key, hours) {
     [fromDate, toDate, fromDate, fromDate, fromTime, toDate, toDate, toTime]
   );
   for (const r of rows) {
-    const [ins] = await pool.query(
-      'INSERT IGNORE INTO notification_log (member_id,lesson_id,kind) VALUES (?,?,?)',
-      [r.member_id, r.lesson_id, key]
-    );
-    if (!ins.affectedRows) continue;
-    const timeText = `${r.slot_date} ${String(r.start_time || '').slice(0, 5)}`;
-    const course = r.course_title || '课程';
-    const detail = `${r.teacher_name ? r.teacher_name + ' 老师 · ' : ''}${r.classroom_name || '地点待定'}`;
-    const content = `您预约的「${course}」将于 ${timeText} 上课。${detail}，请准时到课。`;
-    await writeMessage(null, r.member_id, 'booking_reminder', '上课提醒', content, r.lesson_id);
-    await sendSubscribe(r.member_id, r.lesson_id, key, { course, time: timeText, detail, page: 'pages/bookings/bookings' });
+    const startMs = localStartMillis(r);
+    if (!startMs || startMs <= now) continue;
+    for (const { key, hours } of REMINDERS) {
+      const sendAt = startMs - hours * 60 * 60 * 1000;
+      if (sendAt < now || sendAt >= now + SCAN_INTERVAL_MS) continue;
+      scheduleReminder(r, key, Math.max(0, sendAt - now));
+    }
   }
 }
 
@@ -212,13 +250,12 @@ let scanning = false;
 async function runScan() {
   if (scanning) return;
   scanning = true;
-  try {
-    await scanReminders('remind6h', 6);
-    await scanReminders('remind2h', 2);
-  } catch { /* 单次扫描失败不影响下一次 */ } finally { scanning = false; }
+  try { await scanReminders(); }
+  catch { /* 单次扫描失败不影响下一次 */ }
+  finally { scanning = false; }
 }
 
 export function startReminderScheduler() {
   setTimeout(runScan, 15000).unref();
-  setInterval(runScan, 60 * 60 * 1000).unref();
+  setInterval(runScan, SCAN_INTERVAL_MS).unref();
 }
