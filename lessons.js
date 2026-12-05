@@ -46,8 +46,9 @@ export async function setLessonStudents(conn, lessonId, ids) {
   await conn.query('DELETE FROM lesson_students WHERE lesson_id=?', [lessonId]);
   const uniq = [...new Set((ids || []).map(Number).filter(Boolean))];
   if (uniq.length) {
-    await conn.query('INSERT INTO lesson_students (lesson_id, member_id) VALUES ?',
-      [uniq.map((id) => [lessonId, id])]);
+    // 显式写 status=2：不依赖建表默认值，避免历史库默认值不一致时名单变成「预约中」而不可打卡
+    await conn.query('INSERT INTO lesson_students (lesson_id, member_id, status) VALUES ?',
+      [uniq.map((id) => [lessonId, id, 2])]);
   }
 }
 // ---------- 查询 ----------
@@ -186,6 +187,16 @@ function checkOwner(req, row) {
   return req.user.role === 'admin' || String(row.teacher_id) === String(req.user.teacherId);
 }
 
+// 已打卡课次是考勤与扣课依据，任何保存/删除路径都必须先排除它们。
+async function checkedLessonIds(conn, ids) {
+  const clean = [...new Set(ids.map(Number).filter(Boolean))];
+  if (!clean.length) return new Set();
+  const [rows] = await conn.query(
+    'SELECT DISTINCT lesson_id FROM lesson_checkins WHERE lesson_id IN (?)', [clean]
+  );
+  return new Set(rows.map((r) => Number(r.lesson_id)));
+}
+
 // ================= 路由挂载 =================
 export function mountLessons(app, { q, authenticate }) {
   const base = '/api/admin/lessons';
@@ -232,22 +243,32 @@ export function mountLessons(app, { q, authenticate }) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
+      let skippedCheckedIn = 0;
       if (cleanIds.length) {
-        // ids 由客户端提供：先按归属过滤，避免越权删除他人课次；删课次同时回滚已扣课时。
+        // ids 由客户端提供：先按归属过滤，避免越权删除他人课次；已打卡课次同样保留。
         const [own] = await conn.query(
           'SELECT id FROM lessons WHERE id IN (?) AND teacher_id=?', [cleanIds, req.user.teacherId]
         );
         const ownedIds = own.map((x) => x.id);
-        if (ownedIds.length) {
-          await rollbackLessonHoursBatch(ownedIds, conn);
-          await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ownedIds]);
-          await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ownedIds]);
-          await conn.query('DELETE FROM lessons WHERE id IN (?)', [ownedIds]);
+        const lockedIds = await checkedLessonIds(conn, ownedIds);
+        const deletableIds = ownedIds.filter((id) => !lockedIds.has(Number(id)));
+        skippedCheckedIn += ownedIds.length - deletableIds.length;
+        if (deletableIds.length) {
+          await rollbackLessonHoursBatch(deletableIds, conn);
+          await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [deletableIds]);
+          await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [deletableIds]);
+          await conn.query('DELETE FROM lessons WHERE id IN (?)', [deletableIds]);
         }
       }
+      const snapshotLocked = await checkedLessonIds(
+        conn, lessons.map((l) => Number(l.id)).filter(Boolean)
+      );
+      let restored = 0;
       for (const l of lessons) {
         const id = Number(l.id);
         if (!id || !dateOk(l.slot_date)) continue;
+        // 快照里的已打卡课次不允许被回写覆盖，保留库中现状。
+        if (snapshotLocked.has(id)) { skippedCheckedIn++; continue; }
         await conn.query(
           `INSERT INTO lessons
             (id, series_id, source, semester_id, course_id, title, teacher_id, classroom_id, slot_date,
@@ -264,16 +285,17 @@ export function mountLessons(app, { q, authenticate }) {
             normTime(l.start_time), normTime(l.end_time), l.remark || null, l.lesson_status || 'normal']
         );
         await setLessonStudents(conn, id, l.student_ids ?? []);
+        restored++;
       }
       await conn.commit();
-      res.json({ ok: true, restored: lessons.length });
+      res.json({ ok: true, restored, skippedCheckedIn });
     } catch (e) {
       await conn.rollback();
       throw e;
     } finally { conn.release(); }
   });
 
-  // 一键重置：删除某学期（或任意日期范围）内的全部课程，教师只能重置本人课表。
+  // 一键重置：删除某学期（或任意日期范围）内的课程（已打卡课次保留），教师只能重置本人课表。
   // 重置完成后客户端直接退出编辑态并清空草稿，结果即时生效无需再点保存。
   app.post(`${base}/reset`, authenticate, teacherWriteOnly, async (req, res) => {
     const b = req.body || {};
@@ -301,29 +323,17 @@ export function mountLessons(app, { q, authenticate }) {
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      if (ids.length) {
-        // 回滚已计入的课次台账，避免重置后课时残留
-        const [checked] = await conn.query(
-          `SELECT l.id AS lesson_id, l.course_id, ls.member_id,
-                  ROUND(TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600,2) AS hrs
-           FROM lessons l
-           JOIN lesson_checkins ck ON ck.lesson_id=l.id AND ck.type IN ('normal','makeup')
-           JOIN lesson_students ls ON ls.lesson_id=l.id
-           WHERE l.id IN (?)`, [ids]
-        );
-        for (const r of checked) {
-          await conn.query(
-            `UPDATE student_course_hours SET used_lessons=GREATEST(used_lessons-1,0),
-             used_hours=GREATEST(ROUND(used_hours-?,2),0) WHERE member_id=? AND course_id=?`,
-            [Number(r.hrs) || 0, r.member_id, r.course_id]
-          );
-        }
-        await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
-        await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ids]);
-        await conn.query('DELETE FROM lessons WHERE id IN (?)', [ids]);
+      const lockedIds = await checkedLessonIds(conn, ids);
+      const deletableIds = ids.filter((id) => !lockedIds.has(Number(id)));
+      const skippedCheckedIn = ids.length - deletableIds.length;
+      if (deletableIds.length) {
+        // 已打卡课次不参与重置，也就没有需要回滚的课时台账。
+        await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [deletableIds]);
+        await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [deletableIds]);
+        await conn.query('DELETE FROM lessons WHERE id IN (?)', [deletableIds]);
       }
       await conn.commit();
-      res.json({ ok: true, deleted: ids.length, ids, from, to });
+      res.json({ ok: true, deleted: deletableIds.length, ids: deletableIds, skippedCheckedIn, from, to });
     } catch (e) {
       await conn.rollback();
       throw e;
@@ -425,23 +435,28 @@ export function mountLessons(app, { q, authenticate }) {
     const ids = [];
     try {
       await conn.beginTransaction();
+      let skippedCheckedIn = 0;
+      let deleted = 0;
       if (removeIds.length) {
         // removeIds 来自客户端，先过滤本人课次，否则可越权删除他人名单/打卡/课时
         const [own] = await conn.query(
           'SELECT id FROM lessons WHERE id IN (?) AND teacher_id=?', [removeIds, req.user.teacherId]
         );
         const ownedIds = own.map((x) => x.id);
-        // 删除前回滚已打卡课次台账，避免「课没了但课次已扣」
-        if (ownedIds.length) {
-          await rollbackLessonHoursBatch(ownedIds, conn);
-          await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ownedIds]);
-          await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ownedIds]);
-          await conn.query('DELETE FROM lessons WHERE id IN (?)', [ownedIds]);
+        const lockedIds = await checkedLessonIds(conn, ownedIds);
+        const deletableIds = ownedIds.filter((id) => !lockedIds.has(Number(id)));
+        skippedCheckedIn = ownedIds.length - deletableIds.length;
+        if (deletableIds.length) {
+          await rollbackLessonHoursBatch(deletableIds, conn);
+          await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [deletableIds]);
+          await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [deletableIds]);
+          const [r] = await conn.query('DELETE FROM lessons WHERE id IN (?)', [deletableIds]);
+          deleted = r.affectedRows || 0;
         }
       }
       for (const body of prepared) ids.push(await insertLesson(conn, body));
       await conn.commit();
-      res.json({ ok: true, ids, created: ids.length, deleted: removeIds.length });
+      res.json({ ok: true, ids, created: ids.length, deleted, skippedCheckedIn });
     } catch (e) {
       await conn.rollback();
       throw e;
@@ -487,6 +502,8 @@ export function mountLessons(app, { q, authenticate }) {
     const [row] = await q('SELECT * FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
     if (!checkOwner(req, row)) return res.status(403).json({ error: '只能修改自己名下的课程' });
+    const [checkedRow] = await q('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [row.id]);
+    if (checkedRow.length) return res.status(400).json({ error: '已打卡课程不允许修改，请先撤销打卡' });
     const b = req.body || {};
     // 教师端不允许把课程改派给别的教师
     if (req.user.role === 'teacher') delete b.teacher_id;
@@ -550,6 +567,8 @@ export function mountLessons(app, { q, authenticate }) {
     const [row] = await q('SELECT id,teacher_id FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
     if (!checkOwner(req, row)) return res.status(403).json({ error: '只能删除自己名下的课程' });
+    const [checkedRow] = await q('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [row.id]);
+    if (checkedRow.length) return res.status(400).json({ error: '已打卡课程不允许删除，请先撤销打卡' });
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();

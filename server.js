@@ -3,10 +3,12 @@ import cors from 'cors';
 import crypto from 'crypto';
 import pool from './db.js';
 import { mountLessons, setLessonStudents } from './lessons.js';
+import { configuredTemplates, grantQuota, startReminderScheduler } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
 import { mountSemesters, ensureCourseHours, rollbackLessonHoursBatch } from './semesters.js';
 import { ensureErrorLogsTable, recordError, mountErrorLogs } from './error-logs.js';
+import { ensureOpsTables, cleanupOpsTables, recordApiRequest, mountOps } from './ops.js';
 import { hashPassword, verifyPassword } from './auth.js';
 
 // 学员初始密码：管理员重置学员密码时统一设为此值，并在学员列表展示、标记是否仍为初始密码
@@ -56,7 +58,13 @@ app.use((req, res, next) => {
   };
   res.on('finish', () => {
     const status = res.statusCode;
-    console.log(`[api] ${req.method} ${req.originalUrl} → ${status} ${Date.now() - t0}ms`);
+    const durationMs = Date.now() - t0;
+    console.log(`[api] ${req.method} ${req.originalUrl} → ${status} ${durationMs}ms`);
+    // 运维监控：耗时/状态码落库，按归一化路径聚合，供管理后台「运维监控」查询
+    recordApiRequest({
+      method: req.method, path: req.originalUrl || req.path, status, durationMs,
+      role: req.user?.role, userId: req.user?.uid || req.user?.username, ip: req.ip,
+    });
     // 4xx/5xx 都进日志表（401 登录态过期太频繁，不记）：handler 直接 res.status(4xx/5xx)
     // 而没抛异常时也能被采集；5xx 用 error 级，4xx 用 warn 级。
     if (status >= 400 && status !== 401 && !req._errorLogged) {
@@ -67,7 +75,7 @@ app.use((req, res, next) => {
         message: `HTTP ${status} ${req.method} ${barePath(req.originalUrl || req.path)}${errText ? '：' + errText : ''}`,
         url: req.originalUrl, role: req.user?.role, userId: req.user?.uid || req.user?.username,
         ip: req.ip,
-        details: { method: req.method, status, durationMs: Date.now() - t0, response: body },
+        details: { method: req.method, status, durationMs, response: body },
       });
     }
   });
@@ -389,20 +397,62 @@ function courseHoursOf(durationMin, lessons) {
 function courseDurationOf(v) {
   return Number(v) > 0 ? Number(v) : 60;
 }
+// 课程课时/有效期配置：不限课时开关 + 有效期月数（0 不限 / 3 / 6 / 12 / 24）
+function courseLimitsOf(b) {
+  const unlimited = b.unlimited_lessons === true || b.unlimited_lessons === 1 || b.unlimited_lessons === '1' ? 1 : 0;
+  const n = Number(b.valid_months ?? 0);
+  if (!Number.isInteger(n) || n < 0 || ![0, 3, 6, 12, 24].includes(n)) {
+    return { ok: false, error: '有效期只能是不限 / 3 / 6 / 12 / 24 个月' };
+  }
+  return { ok: true, unlimited, validMonths: n };
+}
+
+// 预约前的课时/有效期硬校验：不限课时只看有效期；有限课时还要扣掉已上 + 在途预约。
+// 返回 null 表示可预约，否则返回给前端的错误文案。学员台账未建时按课程默认课次兜底。
+async function bookingQuotaError(memberId, courseId, lessonIds, conn = null) {
+  const run = conn ? (sql, params) => conn.query(sql, params) : q;
+  const [rows] = await run(
+    `SELECT c.total_lessons AS course_total, c.unlimited_lessons AS course_unlimited,
+            h.total_lessons, h.used_lessons, h.unlimited_lessons, h.valid_until
+     FROM courses c
+     LEFT JOIN student_course_hours h ON h.member_id=? AND h.course_id=c.id
+     WHERE c.id=?`,
+    [memberId, courseId]
+  );
+  if (!rows.length) return '课程不存在';
+  const s = rows[0];
+  if (s.valid_until && String(s.valid_until) < todayStr()) return '课程有效期已结束，不能继续预约';
+  const unlimited = Number(s.unlimited_lessons || s.course_unlimited || 0) === 1;
+  if (unlimited) return null;
+  const total = Number(s.total_lessons ?? s.course_total ?? 0);
+  const used = Number(s.used_lessons || 0);
+  const ids = [...new Set((lessonIds || []).map(Number).filter(Boolean))];
+  const [active] = await run(
+    `SELECT COUNT(*) c FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+     WHERE ls.member_id=? AND l.course_id=? AND ls.status IN (1,2) AND l.slot_date>=CURDATE()
+       AND ls.lesson_id NOT IN (?)`,
+    [memberId, courseId, ids.length ? ids : [0]]
+  );
+  const available = Math.max(total - used - Number(active[0]?.c || 0), 0);
+  if (available < ids.length) return `剩余课次不足，当前可预约 ${available} 节`;
+  return null;
+}
 
 // 管理员：新建
 api.post('/api/admin/courses', authenticate, requireRole('admin'), async (req, res) => {
   const { title, category, description, cover_image, photos, price, duration_min, total_lessons, teacher_id, status, sort } = req.body;
   const lc = validLessonCount(total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const limits = courseLimitsOf(req.body || {});
+  if (!limits.ok) return res.status(400).json({ error: limits.error });
   const photoJson = coursePhotosOf(photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   const duration = courseDurationOf(duration_min);
   const r = await q(
-    `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,hours,teacher_id,status,sort)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,unlimited_lessons,valid_months,hours,teacher_id,status,sort)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [title, category, description, cover_image, photoJson, price || 0, duration,
-     lc.value, courseHoursOf(duration, lc.value), teacher_id || null, status ?? 1, sort || 0]
+     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), teacher_id || null, status ?? 1, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
 });
@@ -411,13 +461,15 @@ api.put('/api/admin/courses/:id', authenticate, requireRole('admin'), async (req
   const b = req.body;
   const lc = validLessonCount(b.total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const limits = courseLimitsOf(b);
+  if (!limits.ok) return res.status(400).json({ error: limits.error });
   const duration = courseDurationOf(b.duration_min);
   const photoJson = coursePhotosOf(b.photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   await q(
-    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,price=?,duration_min=?,total_lessons=?,hours=?,teacher_id=?,status=?,sort=? WHERE id=?`,
+    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,price=?,duration_min=?,total_lessons=?,unlimited_lessons=?,valid_months=?,hours=?,teacher_id=?,status=?,sort=? WHERE id=?`,
     [b.title, b.category, b.description, b.cover_image, photoJson, b.price, duration,
-     lc.value, courseHoursOf(duration, lc.value), b.teacher_id, b.status, b.sort, req.params.id]
+     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), b.teacher_id, b.status, b.sort, req.params.id]
   );
   res.json({ ok: true });
 });
@@ -447,14 +499,16 @@ api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (re
   const { title, category, description, cover_image, photos, price, duration_min, total_lessons, sort } = req.body;
   const lc = validLessonCount(total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const limits = courseLimitsOf(req.body || {});
+  if (!limits.ok) return res.status(400).json({ error: limits.error });
   const photoJson = coursePhotosOf(photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   const duration = courseDurationOf(duration_min);
   const r = await q(
-    `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,hours,teacher_id,status,sort)
-     VALUES (?,?,?,?,?,?,?,?,?,?,2,?)`,
+    `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,unlimited_lessons,valid_months,hours,teacher_id,status,sort)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,2,?)`,
     [title, category, description, cover_image, photoJson, price || 0, duration,
-     lc.value, courseHoursOf(duration, lc.value), req.user.teacherId, sort || 0]
+     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), req.user.teacherId, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
 });
@@ -470,14 +524,16 @@ api.put('/api/teacher/courses/:id', authenticate, requireRole('teacher'), async 
   if (!title) return res.status(400).json({ error: '课程名称不能为空' });
   const lc = validLessonCount(b.total_lessons);
   if (!lc.ok) return res.status(400).json({ error: lc.error });
+  const limits = courseLimitsOf(b);
+  if (!limits.ok) return res.status(400).json({ error: limits.error });
   const duration = courseDurationOf(b.duration_min);
   const photoJson = coursePhotosOf(b.photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   // 缺省值显式转空串，避免字段未提交时被写成 NULL（两端表单都会全量提交）
   await q(
-    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,duration_min=?,total_lessons=?,hours=? WHERE id=?`,
+    `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,duration_min=?,total_lessons=?,unlimited_lessons=?,valid_months=?,hours=? WHERE id=?`,
     [title, String(b.category ?? ''), String(b.description ?? ''), String(b.cover_image ?? ''), photoJson, duration,
-     lc.value, courseHoursOf(duration, lc.value), req.params.id]
+     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), req.params.id]
   );
   res.json({ ok: true });
 });
@@ -495,7 +551,9 @@ async function courseDetail(courseId, user) {
     `SELECT m.id, m.name, m.phone, e.id AS enrollment_id,
             COALESCE(sh.total_lessons, c.total_lessons, 0) AS total_lessons,
             COALESCE(sh.used_lessons, 0) AS used_lessons,
-            GREATEST(COALESCE(sh.total_lessons, c.total_lessons, 0)-COALESCE(sh.used_lessons, 0), 0) AS remaining_lessons,
+            sh.unlimited_lessons, sh.valid_until,
+            CASE WHEN COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0)=1 THEN -1
+                 ELSE GREATEST(COALESCE(sh.total_lessons, c.total_lessons, 0)-COALESCE(sh.used_lessons, 0), 0) END AS remaining_lessons,
             COALESCE(sh.total_hours, c.hours, 0) AS total_hours,
             COALESCE(sh.used_hours, 0) AS used_hours,
             (SELECT COUNT(*) FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
@@ -1044,12 +1102,13 @@ async function lessonStudentsMap(ids) {
   const uniq = [...new Set(ids.map(Number).filter(Boolean))];
   if (!uniq.length) return map;
   const rows = await q(
-    `SELECT ls.lesson_id, ls.member_id, ls.status
-     FROM lesson_students ls WHERE ls.lesson_id IN (?) ORDER BY ls.member_id`, [uniq]
+    `SELECT ls.lesson_id, ls.member_id, ls.status, m.name
+     FROM lesson_students ls LEFT JOIN members m ON m.id=ls.member_id
+     WHERE ls.lesson_id IN (?) ORDER BY ls.member_id`, [uniq]
   );
   for (const r of rows) {
     (map[r.lesson_id] ||= []).push({
-      id: Number(r.member_id), name: `学员${r.member_id}`, status: Number(r.status),
+      id: Number(r.member_id), name: r.name || `学员${r.member_id}`, status: Number(r.status),
     });
   }
   return map;
@@ -1495,6 +1554,8 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
       }
       targets.push(l);
     }
+    const quotaErr = await bookingQuotaError(req.user.memberId, courseId, targets.map((x) => x.id), conn);
+    if (quotaErr) { await conn.rollback(); return res.status(409).json({ error: quotaErr }); }
     const created = [];
     for (const l of targets) {
       const [existing] = await conn.query(
@@ -1654,6 +1715,17 @@ api.get('/api/app/records', authenticate, requireRole('student'), async (req, re
   res.json(rows.map((r) => ({ ...r, startText: hhmm(r.start_time), endText: hhmm(r.end_time) })));
 });
 
+// 小程序订阅消息：模板 ID 由服务端 env 下发，授权结果按课次记账；未配置模板时返回空数组。
+api.get('/api/app/subscribe/templates', authenticate, requireRole('student'), (req, res) => {
+  res.json(configuredTemplates());
+});
+api.post('/api/app/subscribe/grant', authenticate, requireRole('student'), async (req, res) => {
+  const lessonIds = Array.isArray(req.body?.lessonIds) ? req.body.lessonIds : [];
+  const templateIds = Array.isArray(req.body?.templateIds) ? req.body.templateIds : [];
+  const r = await grantQuota(req.user.memberId, lessonIds, templateIds);
+  res.json({ ok: true, ...r });
+});
+
 // ---------- 教师：概览 / 已上架课程 / 可约时段 / 学生预约 ----------
 // 与网页端教师概览共用 teacherOverviewStats，避免两端数字口径不一致。
 api.get('/api/app/teacher/overview', authenticate, requireRole('teacher'), async (req, res) => {
@@ -1705,7 +1777,7 @@ api.get('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'),
   }));
 });
 
-// 批量关闭时段：教师本人可关闭自己的时段（含已预约的：会先取消该预约并通知学员）
+// 批量关闭时段：教师本人可关闭自己的时段（含已预约的：会先取消该预约并通知学员；已打卡课次保留）
 async function deleteTeacherSlots(req, res) {
   const { ids } = req.body || {};
   if (!Array.isArray(ids) || !ids.length) return res.status(400).json({ error: '缺少 ids' });
@@ -1716,24 +1788,35 @@ async function deleteTeacherSlots(req, res) {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    // 先过滤出本人课次：只有 DELETE lessons 带了 teacher_id，级联的名单/打卡/课时回滚若用原始 ids，
-    // 传入他人课次 id 时会出现「课没删掉但名单/打卡/课时被清空」的越权破坏。
+    // 先过滤出本人课次：名单/打卡/课时回滚若用原始 ids，传入他人课次 id 时会出现
+    // 「课没删掉但名单/打卡/课时被清空」的越权破坏。
     const [own] = await conn.query('SELECT id FROM lessons WHERE id IN (?) AND teacher_id=?', [ids, tid]);
     const ownIds = own.map((x) => x.id);
     if (!ownIds.length) {
       await conn.commit();
-      return res.json({ ok: true, deleted: 0, canceled: 0 });
+      return res.json({ ok: true, deleted: 0, canceled: 0, skippedCheckedIn: 0 });
+    }
+    // 已打卡课次是考勤与扣课依据，禁止关闭/删除；只处理未打卡课次。
+    const [checkedRows] = await conn.query(
+      'SELECT DISTINCT lesson_id FROM lesson_checkins WHERE lesson_id IN (?)', [ownIds]
+    );
+    const checked = new Set(checkedRows.map((x) => Number(x.lesson_id)));
+    const deletableIds = ownIds.filter((id) => !checked.has(Number(id)));
+    const skippedCheckedIn = ownIds.length - deletableIds.length;
+    if (!deletableIds.length) {
+      await conn.commit();
+      return res.json({ ok: true, deleted: 0, canceled: 0, skippedCheckedIn });
     }
     const [booked] = await conn.query(
       `SELECT ls.member_id, l.id AS lesson_id, l.slot_date, l.start_time
        FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
        WHERE l.id IN (?)`,
-      [ownIds]
+      [deletableIds]
     );
-    await rollbackLessonHoursBatch(ownIds, conn);
-    await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ownIds]);
-    await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ownIds]);
-    const [r] = await conn.query('DELETE FROM lessons WHERE id IN (?)', [ownIds]);
+    await rollbackLessonHoursBatch(deletableIds, conn);
+    await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [deletableIds]);
+    await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [deletableIds]);
+    const [r] = await conn.query('DELETE FROM lessons WHERE id IN (?)', [deletableIds]);
     if (booked.length) {
       const msgRows = booked.map((b) => [
         b.member_id, 'booking_cancel', '课程安排已调整',
@@ -1742,7 +1825,7 @@ async function deleteTeacherSlots(req, res) {
       await conn.query(`INSERT INTO messages (member_id,type,title,content,related_id) VALUES ?`, [msgRows]);
     }
     await conn.commit();
-    res.json({ ok: true, deleted: r.affectedRows || 0, canceled: booked.length });
+    res.json({ ok: true, deleted: r.affectedRows || 0, canceled: booked.length, skippedCheckedIn });
   } catch (e) {
     await conn.rollback();
     throw e;
@@ -1752,7 +1835,7 @@ async function deleteTeacherSlots(req, res) {
 }
 api.delete('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, deleteTeacherSlots);
 
-// 一键重置：删除该教师某一学期（或任意日期范围）内的全部可约时段，
+// 一键重置：删除该教师某一学期（或任意日期范围）内的可约时段（已打卡课次保留），
 // 已预约时段同样删除并取消预约、通知学员。重置本身即已保存，客户端会清空本地改动。
 api.post('/api/app/teacher/slots/reset', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, async (req, res) => {
   const b = req.body || {};
@@ -1777,30 +1860,24 @@ api.post('/api/app/teacher/slots/reset', authenticate, requireRole('teacher', 'a
     if (b.semesterId) { lsql += ' AND semester_id=?'; lp.push(Number(b.semesterId)); }
     const [lessons] = await conn.query(lsql, lp);
     const ids = lessons.map((r) => r.id);
-    let canceled = 0;
+    // 已打卡课次不参与重置：考勤记录与学员名单必须保留。
+    let checked = new Set();
     if (ids.length) {
+      const [checkedRows] = await conn.query(
+        'SELECT DISTINCT lesson_id FROM lesson_checkins WHERE lesson_id IN (?)', [ids]
+      );
+      checked = new Set(checkedRows.map((x) => Number(x.lesson_id)));
+    }
+    const deletableIds = ids.filter((id) => !checked.has(Number(id)));
+    const skippedCheckedIn = ids.length - deletableIds.length;
+    let canceled = 0;
+    if (deletableIds.length) {
       const [affected] = await conn.query(
         `SELECT ls.member_id, l.id, l.slot_date, l.start_time
-         FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id WHERE l.id IN (?)`, [ids]
+         FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id WHERE l.id IN (?)`, [deletableIds]
       );
-      // 回滚已计入的课次台账，避免重置后课次残留
-      const [counted] = await conn.query(
-        `SELECT l.id AS lesson_id, l.course_id, ls.member_id,
-                ROUND(TIME_TO_SEC(TIMEDIFF(l.end_time,l.start_time))/3600,2) AS hrs
-         FROM lessons l
-         JOIN lesson_checkins ck ON ck.lesson_id=l.id AND ck.type IN ('normal','makeup')
-         JOIN lesson_students ls ON ls.lesson_id=l.id
-         WHERE l.id IN (?)`, [ids]
-      );
-      for (const r of counted) {
-        await conn.query(
-          `UPDATE student_course_hours SET used_lessons=GREATEST(used_lessons-1,0),
-           used_hours=GREATEST(ROUND(used_hours-?,2),0) WHERE member_id=? AND course_id=?`,
-          [Number(r.hrs) || 0, r.member_id, r.course_id]
-        );
-      }
-      await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [ids]);
-      await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [ids]);
+      await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [deletableIds]);
+      await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [deletableIds]);
       for (const a of affected) {
         await conn.query(
           `INSERT INTO messages (member_id,type,title,content,related_id)
@@ -1809,10 +1886,10 @@ api.post('/api/app/teacher/slots/reset', authenticate, requireRole('teacher', 'a
         );
         canceled++;
       }
-      await conn.query('DELETE FROM lessons WHERE id IN (?) AND teacher_id=?', [ids, tid]);
+      await conn.query('DELETE FROM lessons WHERE id IN (?) AND teacher_id=?', [deletableIds, tid]);
     }
     await conn.commit();
-    res.json({ ok: true, deleted: ids.length, canceled, from, to });
+    res.json({ ok: true, deleted: deletableIds.length, canceled, skippedCheckedIn, from, to });
   } catch (e) {
     await conn.rollback();
     res.status(500).json({ error: e.message });
@@ -1825,6 +1902,7 @@ api.post('/api/app/teacher/slots/reset', authenticate, requireRole('teacher', 'a
 //   - 提交里有、库里也有 → 复用原行（保住预约/status），仅更新 end/course/classroom
 //   - 提交里有、库里没有 → 新增
 //   - 库里有、提交里没有 → 删除并取消预约、通知学员（等价于用户删掉了该时段）
+//   - 已打卡课次 → 整体锁定：既不更新也不删除，名单原样保留
 api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, async (req, res) => {
   const b = req.body || {};
   const tid = await teacherScope(req, b.teacherId);
@@ -1893,8 +1971,17 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     );
     const byKey = new Map(existing.map((r) => [`${r.slot_date}|${hhmm(r.start_time)}`, r]));
     const byId = new Map(existing.map((r) => [String(r.id), r]));
+    // 已打卡课次整体锁定：时间、课程、教室、名单都不允许被整表保存覆盖。
+    let checked = new Set();
+    if (existing.length) {
+      const [checkedRows] = await conn.query(
+        'SELECT DISTINCT lesson_id FROM lesson_checkins WHERE lesson_id IN (?)',
+        [existing.map((r) => r.id)]
+      );
+      checked = new Set(checkedRows.map((x) => Number(x.lesson_id)));
+    }
     const kept = new Set();
-    let skipped = 0;
+    let skipped = 0, locked = 0;
 
     // 2) 同一批里重复的 date|start 只保留第一条
     const seen = new Set();
@@ -1915,6 +2002,12 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
       // 若仍按 key 匹配会被当成"删旧建新"，丢掉原课次的打卡记录与学生名单（网页端是原地 updateLesson）。
       const byIdHit = s.id && !kept.has(s.id) ? byId.get(String(s.id)) : null;
       const old = byIdHit || byKey.get(key);
+      // 已打卡课次只允许原样保留，不执行 UPDATE，也不覆盖学生名单。
+      if (old && checked.has(Number(old.id))) {
+        kept.add(old.id);
+        locked++;
+        continue;
+      }
       const st = hhmmss(s.st), en = hhmmss(s.en);
       let lessonId;
       if (old) {
@@ -1932,10 +2025,22 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
         );
         lessonId = r.insertId; created++;
       }
-      // 学生名单：显式带 student_ids 才覆盖；基线不带则保留库中已有名单
+      // 学生名单：显式带 student_ids 才覆盖；基线不带则保留库中已有名单。
+      // 已打卡课次的名单是考勤/扣课依据，保存课表不得覆盖（要改先撤销打卡）。
       if (s.students !== undefined) {
-        try { await setLessonStudents(conn, lessonId, s.students); }
-        catch { assignFail++; }
+        const [checked] = await conn.query('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [lessonId]);
+        if (!checked.length) {
+          // 用保存点包住名单写入：即便某段名单写入失败，也不能留下「删了旧名单、新名单没写进去」的半成品
+          await conn.query('SAVEPOINT roster_write');
+          try {
+            await setLessonStudents(conn, lessonId, s.students);
+            await conn.query('RELEASE SAVEPOINT roster_write');
+          } catch {
+            await conn.query('ROLLBACK TO SAVEPOINT roster_write');
+            await conn.query('RELEASE SAVEPOINT roster_write');
+            assignFail++;
+          }
+        }
       }
     }
 
@@ -1963,7 +2068,7 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
     }
 
     await conn.commit();
-    res.json({ ok: true, created, updated, deleted: delIds.length, canceled, skipped, assignFail, total: normalized.length });
+    res.json({ ok: true, created, updated, deleted: delIds.length, canceled, skipped, locked, assignFail, total: normalized.length });
   } catch (e) {
     await conn.rollback();
     res.status(500).json({ error: e.message });
@@ -2021,11 +2126,20 @@ api.post('/api/app/teacher/assign', authenticate, requireRole('teacher', 'admin'
       }
     }
     const [lessons] = await conn.query(
-      'SELECT id FROM lessons WHERE teacher_id=? AND slot_date=? AND start_time=? FOR UPDATE',
+      'SELECT id,course_id FROM lessons WHERE teacher_id=? AND slot_date=? AND start_time=? FOR UPDATE',
       [tid, slotDate, stHms]
     );
     if (!lessons.length) { await conn.rollback(); return res.status(404).json({ error: '该时段不存在，请先保存课表' }); }
     const lessonId = lessons[0].id;
+    const [checked] = await conn.query('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [lessonId]);
+    if (checked.length) {
+      await conn.rollback();
+      return res.status(400).json({ error: '该课次已打卡，请先撤销打卡后再更换学员' });
+    }
+    if (lessons[0].course_id) {
+      const quotaErr = await bookingQuotaError(memberId, lessons[0].course_id, [lessonId], conn);
+      if (quotaErr) { await conn.rollback(); return res.status(409).json({ error: quotaErr }); }
+    }
     const [exist] = await conn.query(
       'SELECT member_id FROM lesson_students WHERE lesson_id=?', [lessonId]
     );
@@ -2111,8 +2225,8 @@ async function reviewBookingRequest(lessonId, memberId, user, action, note) {
   try {
     await conn.beginTransaction();
     const ownSql = user.role === 'teacher'
-      ? 'SELECT id FROM lessons WHERE id=? AND teacher_id=? FOR UPDATE'
-      : 'SELECT id FROM lessons WHERE id=? FOR UPDATE';
+      ? 'SELECT id,course_id FROM lessons WHERE id=? AND teacher_id=? FOR UPDATE'
+      : 'SELECT id,course_id FROM lessons WHERE id=? FOR UPDATE';
     const ownParams = user.role === 'teacher' ? [lessonId, user.teacherId] : [lessonId];
     const [rows] = await conn.query(ownSql, ownParams);
     if (!rows.length) {
@@ -2133,6 +2247,10 @@ async function reviewBookingRequest(lessonId, memberId, user, action, note) {
         'SELECT 1 FROM lesson_students WHERE lesson_id=? AND member_id<>? AND status=2 LIMIT 1', [lessonId, memberId]
       );
       if (taken.length) { await conn.rollback(); return { error: '该课次已有确认的预约', code: 409 }; }
+      if (rows[0].course_id) {
+        const quotaErr = await bookingQuotaError(memberId, rows[0].course_id, [lessonId], conn);
+        if (quotaErr) { await conn.rollback(); return { error: quotaErr, code: 409 }; }
+      }
     }
     await conn.query(
       'UPDATE lesson_students SET status=?, approved_at=? WHERE lesson_id=? AND member_id=?',
@@ -2313,8 +2431,9 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
     `SELECT c.*, t.name AS teacher_name,
             COALESCE(os.open_slots,0) AS open_slots,
             e.status AS enroll_status, e.id AS enrollment_id, e.review_note,
-            sh.total_lessons, sh.used_lessons,
-            GREATEST(COALESCE(sh.total_lessons,0)-COALESCE(sh.used_lessons,0),0) AS remaining_lessons,
+            sh.total_lessons, sh.used_lessons, sh.unlimited_lessons, sh.valid_until,
+            CASE WHEN COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0)=1 THEN -1
+                 ELSE GREATEST(COALESCE(sh.total_lessons,c.total_lessons,0)-COALESCE(sh.used_lessons,0),0) END AS remaining_lessons,
             sh.total_hours, sh.used_hours,
             ROUND(GREATEST(COALESCE(sh.total_hours,0)-COALESCE(sh.used_hours,0),0),2) AS remaining_hours
      FROM courses c LEFT JOIN teachers t ON t.id=c.teacher_id
@@ -2420,6 +2539,9 @@ mountSemesters(api, { authenticate, requireRole });
 // 错误日志：前端上报 + 管理员查询
 mountErrorLogs(api, { authenticate, requireRole });
 
+// 运维监控：埋点上报 / 接口耗时 / 操作审计 / 数据备份（管理端查询全部仅管理员）
+mountOps(api, { authenticate, requireRole });
+
 // 兜底：挂在 router 末尾，未匹配到任何路由时打日志（否则只有一行无信息的 404，很难查）
 api.use((req, res) => {
   console.log(`[api 404] ${req.method} ${req.originalUrl}`);
@@ -2468,4 +2590,10 @@ process.on('uncaughtException', (err) => {
 const PORT = process.env.PORT || 3001;
 // 建表不阻塞启动：数据库异常时业务接口照常可用，失败只打 warn
 ensureErrorLogsTable();
+// 运维监控表：同上，新代码先部署也能自动建表；每小时清理过期采集数据
+ensureOpsTables();
+cleanupOpsTables();
+setInterval(cleanupOpsTables, 60 * 60 * 1000).unref();
+// 课前 6h/2h 提醒：进程内每小时扫描一次；无模板配置时仍写站内消息。
+startReminderScheduler();
 app.listen(PORT, () => console.log(`🎹 GoldenKey server on http://localhost:${PORT}${API_PREFIX}/api`));

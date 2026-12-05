@@ -344,6 +344,8 @@ CREATE TABLE IF NOT EXISTS courses (
   price DECIMAL(10,2) DEFAULT 0,
   duration_min INT DEFAULT 60,
   total_lessons INT NOT NULL DEFAULT 0 COMMENT '课程默认总课次数（与学期无关）',
+  unlimited_lessons TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名台账不再按课次限制',
+  valid_months INT NOT NULL DEFAULT 0 COMMENT '有效期月数：0不限 3/6/12/24',
   hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '课程总时长（小时，仅教师总体时长统计用）',
   teacher_id INT,
   status TINYINT DEFAULT 1 COMMENT '1上架 0下架/申请未通过 2教师申请待审核',
@@ -472,6 +474,8 @@ CREATE TABLE IF NOT EXISTS student_course_hours (
   member_id INT NOT NULL COMMENT '学员',
   course_id INT NOT NULL COMMENT '课程',
   total_lessons INT NOT NULL DEFAULT 0 COMMENT '总课次数',
+  unlimited_lessons TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名时由课程配置写入',
+  valid_until DATE NULL COMMENT '有效期截止日，报名审核通过时按课程配置写入；NULL=不限',
   used_lessons INT NOT NULL DEFAULT 0 COMMENT '已上课次数',
   total_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '总时长（小时，仅教师统计用）',
   used_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '已上时长（小时，仅教师统计用）',
@@ -485,7 +489,7 @@ CREATE TABLE IF NOT EXISTS student_course_hours (
 CREATE TABLE IF NOT EXISTS messages (
   id INT PRIMARY KEY AUTO_INCREMENT,
   member_id INT,
-  type VARCHAR(32) COMMENT 'booking_reminder/booking_success/booking_cancel',
+  type VARCHAR(32) COMMENT 'booking_reminder/booking_success/booking_cancel/lesson_checkin/enroll_submit/enroll_approved/enroll_rejected',
   title VARCHAR(120),
   content TEXT,
   is_read TINYINT DEFAULT 0,
@@ -493,6 +497,28 @@ CREATE TABLE IF NOT EXISTS messages (
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL
 );
+
+-- 小程序订阅消息授权额度：一次授权只够发一条，按课次+模板分别记账
+CREATE TABLE IF NOT EXISTS subscribe_quota (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  member_id INT NOT NULL COMMENT '学员',
+  lesson_id INT NOT NULL COMMENT '课次',
+  template_key VARCHAR(20) NOT NULL COMMENT 'checkin/remind6h/remind2h',
+  quota INT NOT NULL DEFAULT 0 COMMENT '剩余可发送次数',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_quota (member_id, lesson_id, template_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='小程序订阅消息授权额度';
+
+-- 通知去重：课前 6h/2h 提醒每课次每学员每类只发一次
+CREATE TABLE IF NOT EXISTS notification_log (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  member_id INT NOT NULL,
+  lesson_id INT NOT NULL,
+  kind VARCHAR(20) NOT NULL COMMENT 'remind6h/remind2h',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_notice (member_id, lesson_id, kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='通知发送去重记录';
 
 -- 后台账号（商家端 / 教师 / 学员登录）
 CREATE TABLE IF NOT EXISTS admin_users (
@@ -526,6 +552,51 @@ CREATE TABLE IF NOT EXISTS error_logs (
   KEY idx_logs_source_level (source, level),
   KEY idx_logs_created_source (created_at, source)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='前端/后端错误日志';
+
+-- 运维监控：接口耗时与状态码（7 天）、埋点事件（30 天）、管理员敏感操作审计（180 天）
+CREATE TABLE IF NOT EXISTS api_request_logs (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  method VARCHAR(10) NOT NULL,
+  path VARCHAR(500) NOT NULL,
+  duration_ms INT NOT NULL DEFAULT 0,
+  status SMALLINT NOT NULL DEFAULT 0,
+  role VARCHAR(32) NOT NULL DEFAULT '',
+  user_id VARCHAR(64) NOT NULL DEFAULT '',
+  ip VARCHAR(64) NOT NULL DEFAULT '',
+  created_at DATETIME(3) NOT NULL,
+  KEY idx_api_created (created_at),
+  KEY idx_api_path_created (path(120), created_at),
+  KEY idx_api_duration (duration_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='接口耗时与状态码采集（定期清理）';
+
+CREATE TABLE IF NOT EXISTS track_events (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  event VARCHAR(64) NOT NULL COMMENT '事件名',
+  source VARCHAR(20) NOT NULL DEFAULT 'admin' COMMENT '来源：admin/miniprogram',
+  page VARCHAR(500) NOT NULL DEFAULT '',
+  session_id VARCHAR(64) NOT NULL DEFAULT '',
+  role VARCHAR(32) NOT NULL DEFAULT '',
+  user_id VARCHAR(64) NOT NULL DEFAULT '',
+  props TEXT COMMENT '附加属性（JSON）',
+  ip VARCHAR(64) NOT NULL DEFAULT '',
+  created_at DATETIME(3) NOT NULL,
+  KEY idx_track_created (created_at),
+  KEY idx_track_event_created (event, created_at),
+  KEY idx_track_source_created (source, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='前端/小程序埋点事件';
+
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  operator VARCHAR(64) NOT NULL DEFAULT '',
+  role VARCHAR(32) NOT NULL DEFAULT '',
+  action VARCHAR(64) NOT NULL,
+  target VARCHAR(255) NOT NULL DEFAULT '',
+  details TEXT,
+  ip VARCHAR(64) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL,
+  KEY idx_audit_created (created_at),
+  KEY idx_audit_action (action, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='管理员敏感操作审计';
 
 -- 核心新表外键：集中补建（放在所有 CREATE TABLE 之后，避免引用尚未创建的表）。
 -- 全部 ON DELETE 采用 SET NULL / CASCADE 以配合业务里的软删除与事务删除流程。
@@ -595,6 +666,13 @@ mkdir -p "$DEPLOY_PATH"
 chown -R "$DEPLOY_USER":"$DEPLOY_USER" "$DEPLOY_PATH"
 chmod 755 "$DEPLOY_PATH"
 log "部署目录 ${DEPLOY_PATH} 已就绪，属主 ${DEPLOY_USER}"
+
+# 备份目录：运维监控页「立即备份 / 下载」由应用进程写文件，必须与 SSH 部署账号同属主
+BACKUP_DIR="${OPS_BACKUP_DIR:-/var/backups/goldenkey}"
+mkdir -p "$BACKUP_DIR"
+chown -R "$DEPLOY_USER":"$DEPLOY_USER" "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+log "备份目录 ${BACKUP_DIR} 已就绪，属主 ${DEPLOY_USER}"
 
 echo ""
 echo -e "${C_GREEN}========== 环境准备完成 ==========${C_RESET}"

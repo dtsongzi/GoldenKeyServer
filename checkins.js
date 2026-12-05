@@ -6,6 +6,7 @@
 // 教师只能看/打卡自己的课；管理员可指定 teacherId 查看任意教师。
 import pool from './db.js';
 import { adjustUsedHoursByLesson, currentSemester } from './semesters.js';
+import { notifyCheckin } from './notifications.js';
 
 const dateOk = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 const CHECKIN_TYPES = ['normal', 'makeup', 'student_cancel', 'teacher_cancel'];
@@ -51,6 +52,7 @@ async function ensureMembersInScope(conn, memberIds, user) {
   return rows.length === memberIds.length ? null : '所选学员不存在、已封禁或不在本人名下';
 }
 
+// 学员名单只认 lesson_students：已打卡课次禁止覆盖/删除，名单即当时考勤依据。
 async function studentsOf(lessonIds) {
   const approved = {};
   const pending = {};
@@ -116,6 +118,32 @@ async function listLessonsWithCheckin(req, { from, to, teacherId, memberId }) {
       pendingStudents,
     };
   });
+}
+
+// 打卡成功后通知学员：站内消息 + 订阅消息（模板未配置时只写站内消息）。
+// 事务提交后调用；课次/学员/课时都重新查一次，保证拿到的是扣课后的最新值。
+async function notifyLessonCheckin(lessonId, memberIds) {
+  const ids = [...new Set((memberIds || []).map(Number).filter(Boolean))];
+  if (!ids.length) return;
+  try {
+    const [rows] = await pool.query(`${SELECT_LESSON} WHERE l.id=?`, [lessonId]);
+    if (!rows.length) return;
+    const l = rows[0];
+    const timeText = `${l.slot_date} ${String(l.start_time || '').slice(0, 5)}`;
+    for (const memberId of ids) {
+      const [h] = await pool.query(
+        `SELECT total_lessons,used_lessons,unlimited_lessons FROM student_course_hours
+         WHERE member_id=? AND course_id=?`, [memberId, l.course_id]
+      );
+      const row = h[0] || {};
+      const remainingText = Number(row.unlimited_lessons || 0) === 1
+        ? '不限'
+        : String(Math.max(Number(row.total_lessons || 0) - Number(row.used_lessons || 0), 0));
+      await notifyCheckin([memberId], lessonId, {
+        course: l.title || '课程', time: timeText, teacher: l.teacher_name || '', remainingText,
+      });
+    }
+  } catch { /* 通知失败不影响打卡结果 */ }
 }
 
 export function mountCheckins(api, { authenticate, requireRole }) {
@@ -242,6 +270,9 @@ export function mountCheckins(api, { authenticate, requireRole }) {
       // 学员取消 / 教师取消不扣学员课次数
       if (!isCancel) await adjustUsedHoursByLesson(lessonId, +1, conn);
       await conn.commit();
+      if (!isCancel) {
+        await notifyLessonCheckin(lessonId, memberIds.length ? memberIds : stu.map((x) => x.member_id));
+      }
       res.json({ ok: true, id: r.insertId, already: false, type });
     } catch (e) {
       await conn.rollback();

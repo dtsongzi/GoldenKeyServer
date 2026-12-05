@@ -43,19 +43,33 @@ export async function resolveSemesterSlot(slotDate, givenId) {
 }
 
 // 报名审核通过时初始化课次台账：总课次取 courses.total_lessons，总时长取 courses.hours（仅教师统计）。
-// 已存在台账则只补 0 值字段，不覆盖老师已经改过的数据。
+// 不限课时 / 有效期由课程配置写入；已存在台账只补 0 值，不覆盖管理员手工修正过的数据。
 export async function ensureCourseHours(memberId, courseId) {
   if (!memberId || !courseId) return;
-  const [c] = await pool.query('SELECT hours, total_lessons FROM courses WHERE id=?', [courseId]);
+  const [c] = await pool.query(
+    'SELECT hours,total_lessons,unlimited_lessons,valid_months FROM courses WHERE id=?', [courseId]
+  );
   const hours = round2(c[0]?.hours || 0);
   const lessons = Number(c[0]?.total_lessons || 0);
+  const unlimited = Number(c[0]?.unlimited_lessons || 0) === 1 ? 1 : 0;
+  const months = Number(c[0]?.valid_months || 0);
+  let validUntil = null;
+  if (months > 0) {
+    const d = new Date();
+    d.setMonth(d.getMonth() + months);
+    const p = (n) => String(n).padStart(2, '0');
+    validUntil = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
   await pool.query(
-    `INSERT INTO student_course_hours (member_id,course_id,total_lessons,used_lessons,total_hours,used_hours)
-     VALUES (?,?,?,0,?,0)
+    `INSERT INTO student_course_hours
+       (member_id,course_id,total_lessons,unlimited_lessons,valid_until,used_lessons,total_hours,used_hours)
+     VALUES (?,?,?,?,?,0,?,0)
      ON DUPLICATE KEY UPDATE
        total_lessons = CASE WHEN total_lessons=0 THEN VALUES(total_lessons) ELSE total_lessons END,
+       unlimited_lessons = VALUES(unlimited_lessons),
+       valid_until = COALESCE(valid_until, VALUES(valid_until)),
        total_hours = CASE WHEN total_hours=0 THEN VALUES(total_hours) ELSE total_hours END`,
-    [memberId, courseId, lessons, hours]
+    [memberId, courseId, lessons, unlimited, validUntil, hours]
   );
 }
 
@@ -82,8 +96,9 @@ export async function adjustUsedHoursByLesson(lessonId, direction, conn = null) 
   const deltaHours = direction >= 0 ? hours : -hours;
   for (const memberId of members) {
     await run(
-      `INSERT INTO student_course_hours (member_id,course_id,total_lessons,used_lessons,total_hours,used_hours)
-       VALUES (?,?,0,GREATEST(?,0),0,GREATEST(?,0))
+      `INSERT INTO student_course_hours
+         (member_id,course_id,total_lessons,unlimited_lessons,valid_until,used_lessons,total_hours,used_hours)
+       VALUES (?,?,0,0,NULL,GREATEST(?,0),0,GREATEST(?,0))
        ON DUPLICATE KEY UPDATE
          used_lessons = GREATEST(used_lessons + ?, 0),
          used_hours = GREATEST(ROUND(used_hours + ?, 2), 0)`,
@@ -128,16 +143,18 @@ async function hoursView(rows) {
   return rows.map((r) => {
     const total = Number(r.total_lessons || 0);
     const used = Number(r.used_lessons || 0);
-    const remaining = Math.max(total - used, 0);
+    const unlimited = Number(r.unlimited_lessons || 0) === 1;
+    const remaining = unlimited ? -1 : Math.max(total - used, 0);
     return {
       ...r,
       total_lessons: total,
       used_lessons: used,
+      unlimited_lessons: unlimited ? 1 : 0,
       remaining_lessons: remaining,
       total_hours: round2(r.total_hours),
       used_hours: round2(r.used_hours),
       remaining_hours: round2(Math.max(round2(r.total_hours) - round2(r.used_hours), 0)),
-      lessons_text: `${used} / ${remaining} 课次`,
+      lessons_text: unlimited ? '不限课次' : `${used} / ${remaining} 课次`,
     };
   });
 }

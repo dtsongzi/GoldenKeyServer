@@ -107,7 +107,7 @@ jobs:
       - name: Verify dist output
         run: |
           set -e
-          for f in server.js db.js auth.js lessons.js error-logs.js package.json; do
+          for f in server.js db.js auth.js lessons.js error-logs.js ops.js package.json; do
             test -s "dist/$f" || { echo "::error::dist/$f 缺失"; exit 1; }
           done
           for p in express mysql2 cors; do
@@ -208,6 +208,12 @@ jobs:
             echo 'AUTH_SECRET='"$AUTH_SECRET_V"
             echo 'WX_APPID=${{ secrets.WX_APPID }}'
             echo 'WX_SECRET=${{ secrets.WX_SECRET }}'
+            echo 'WX_TMPL_CHECKIN=${{ secrets.WX_TMPL_CHECKIN }}'
+            echo 'WX_TMPL_REMIND_6H=${{ secrets.WX_TMPL_REMIND_6H }}'
+            echo 'WX_TMPL_REMIND_2H=${{ secrets.WX_TMPL_REMIND_2H }}'
+            echo 'WX_TMPL_FIELDS=${{ secrets.WX_TMPL_FIELDS }}'
+            echo 'OPS_BACKUP_DIR=${{ secrets.OPS_BACKUP_DIR }}'
+            echo 'OPS_BACKUP_KEEP_DAYS=${{ secrets.OPS_BACKUP_KEEP_DAYS }}'
           } > "$STAGE/.env"
           chmod 600 "$STAGE/.env"
           echo "=== .env written (value lengths, no values shown) ==="
