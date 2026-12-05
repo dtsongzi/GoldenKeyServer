@@ -338,8 +338,9 @@ api.post('/api/messages/read-all', authenticate, async (req, res) => {
   if (!req.user || req.user.role !== 'student' || !req.user.memberId) {
     return res.status(403).json({ error: '仅学员可操作自己的消息' });
   }
-  const [r] = await q('UPDATE messages SET is_read=1 WHERE member_id=? AND is_read=0', [req.user.memberId]);
-  res.json({ ok: true, updated: r.affectedRows || 0 });
+  // q() 对 UPDATE 直接返回 mysql2 的 OkPacket，不是 rows 数组，不能再解构
+  const r = await q('UPDATE messages SET is_read=1 WHERE member_id=? AND is_read=0', [req.user.memberId]);
+  res.json({ ok: true, updated: r?.affectedRows || 0 });
 });
 
 // ================= 鉴权 =================
