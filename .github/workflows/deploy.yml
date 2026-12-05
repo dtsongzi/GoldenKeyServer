@@ -107,7 +107,7 @@ jobs:
       - name: Verify dist output
         run: |
           set -e
-          for f in server.js db.js auth.js lessons.js error-logs.js ops.js package.json; do
+          for f in server.js db.js auth.js lessons.js error-logs.js notifications.js ops.js push.js package.json; do
             test -s "dist/$f" || { echo "::error::dist/$f 缺失"; exit 1; }
           done
           for p in express mysql2 cors; do

@@ -153,7 +153,8 @@ export async function notifyCheckin(memberIds, lessonId, ctx) {
 export async function sendSubscribe(memberId, lessonId, key, ctx) {
   try {
     const templateId = templateIds()[key];
-    if (!templateId || !memberId || !lessonId) return false;
+    // lessonId=0 表示管理后台主动推送，只消费通用额度；课次提醒仍传具体 lessonId。
+    if (!templateId || !memberId || lessonId === undefined || lessonId === null) return false;
     if (!(await hasQuota(memberId, lessonId, key))) return false;
     const [members] = await pool.query('SELECT openid FROM members WHERE id=? AND status=1', [memberId]);
     if (!members.length || !members[0].openid) return false;

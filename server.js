@@ -3,12 +3,13 @@ import cors from 'cors';
 import crypto from 'crypto';
 import pool, { ensureSchema } from './db.js';
 import { mountLessons, setLessonStudents } from './lessons.js';
-import { configuredTemplates, grantQuota, startReminderScheduler } from './notifications.js';
+import { configuredTemplates, grantQuota, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
 import { mountSemesters, ensureCourseHours, rollbackLessonHoursBatch } from './semesters.js';
 import { ensureErrorLogsTable, recordError, mountErrorLogs } from './error-logs.js';
-import { ensureOpsTables, cleanupOpsTables, recordApiRequest, mountOps } from './ops.js';
+import { ensureOpsTables, cleanupOpsTables, recordApiRequest, mountOps, recordAudit } from './ops.js';
+import { mountPush } from './push.js';
 import { hashPassword, verifyPassword } from './auth.js';
 
 // 学员初始密码：管理员重置学员密码时统一设为此值，并在学员列表展示、标记是否仍为初始密码
@@ -2549,6 +2550,9 @@ mountErrorLogs(api, { authenticate, requireRole });
 
 // 运维监控：埋点上报 / 接口耗时 / 操作审计 / 数据备份（管理端查询全部仅管理员）
 mountOps(api, { authenticate, requireRole });
+
+// 消息推送：管理员/教师给指定学员发站内消息 + 微信订阅消息
+mountPush(api, { q, authenticate, requireRole, recordAudit });
 
 // 兜底：挂在 router 末尾，未匹配到任何路由时打日志（否则只有一行无信息的 404，很难查）
 api.use((req, res) => {
