@@ -80,16 +80,19 @@ export function configuredTemplates() {
   return TEMPLATE_KEYS.filter((k) => ids[k]).map((key) => ({ key, templateId: ids[key] }));
 }
 
-// 学生授权成功后把额度记到具体课次：一次授权只够发一条，6h/2h 各需一次授权。
+// 学生授权后记账：一次授权只够发一条。
+// lessonIds 非空 → 记到具体课次；为空 → 记通用额度（lesson_id=0），覆盖该学员后续所有课次。
+// 发送时优先扣课次专属额度，没有再扣通用额度；notification_log 仍保证每节课每种提醒只发一次。
 export async function grantQuota(memberId, lessonIds, templateIds) {
   const ids = [...new Set((Array.isArray(templateIds) ? templateIds : []).map(String).filter(Boolean))];
   const lessons = [...new Set((Array.isArray(lessonIds) ? lessonIds : []).map(Number).filter(Boolean))];
-  if (!memberId || !ids.length || !lessons.length) return { granted: 0 };
+  if (!memberId || !ids.length) return { granted: 0 };
   const byTemplate = Object.fromEntries(Object.entries(templateIds()).map(([k, v]) => [v, k]));
   const keys = [...new Set(ids.map((id) => byTemplate[id]).filter((k) => TEMPLATE_KEYS.includes(k)))];
   if (!keys.length) return { granted: 0 };
+  const targets = lessons.length ? lessons : [0];
   const rows = [];
-  for (const lessonId of lessons) for (const key of keys) rows.push([memberId, lessonId, key]);
+  for (const lessonId of targets) for (const key of keys) rows.push([memberId, lessonId, key]);
   await pool.query(
     `INSERT INTO subscribe_quota (member_id,lesson_id,template_key,quota) VALUES ?
      ON DUPLICATE KEY UPDATE quota = LEAST(quota + 1, 20)`,
@@ -100,16 +103,21 @@ export async function grantQuota(memberId, lessonIds, templateIds) {
 
 async function hasQuota(memberId, lessonId, key) {
   const [rows] = await pool.query(
-    'SELECT quota FROM subscribe_quota WHERE member_id=? AND lesson_id=? AND template_key=? AND quota > 0',
-    [memberId, lessonId, key]
+    'SELECT quota FROM subscribe_quota WHERE member_id=? AND template_key=? AND quota > 0 AND lesson_id IN (?, 0) LIMIT 1',
+    [memberId, key, lessonId]
   );
   return rows.length > 0;
 }
 
 async function consumeQuota(memberId, lessonId, key) {
-  const [r] = await pool.query(
+  let [r] = await pool.query(
     'UPDATE subscribe_quota SET quota = quota - 1 WHERE member_id=? AND lesson_id=? AND template_key=? AND quota > 0',
     [memberId, lessonId, key]
+  );
+  if (r.affectedRows > 0) return true;
+  [r] = await pool.query(
+    'UPDATE subscribe_quota SET quota = quota - 1 WHERE member_id=? AND lesson_id=0 AND template_key=? AND quota > 0',
+    [memberId, key]
   );
   return r.affectedRows > 0;
 }

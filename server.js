@@ -332,6 +332,14 @@ api.post('/api/messages/:id/read', authenticate, async (req, res) => {
   await q('UPDATE messages SET is_read=1 WHERE id=?', [req.params.id]);
   res.json({ ok: true });
 });
+// 一键已读：只操作当前登录学员自己的消息，memberId 取自 token，不信任请求体
+api.post('/api/messages/read-all', authenticate, async (req, res) => {
+  if (!req.user || req.user.role !== 'student' || !req.user.memberId) {
+    return res.status(403).json({ error: '仅学员可操作自己的消息' });
+  }
+  const [r] = await q('UPDATE messages SET is_read=1 WHERE member_id=? AND is_read=0', [req.user.memberId]);
+  res.json({ ok: true, updated: r.affectedRows || 0 });
+});
 
 // ================= 鉴权 =================
 api.post('/api/admin/login', async (req, res) => {
