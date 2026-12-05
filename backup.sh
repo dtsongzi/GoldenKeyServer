@@ -90,7 +90,10 @@ CONN_HOST="$DB_HOST"
 if [[ "$CONN_HOST" == "localhost" ]]; then
   CONN_HOST="127.0.0.1"
 fi
-CONN_ARGS=( --protocol=TCP -h "$CONN_HOST" -P "$DB_PORT" )
+# --no-defaults 必须是 mysqldump 的第一个选项：忽略 /etc/my.cnf、~/.my.cnf 等配置，
+# 否则配置里的 password 会覆盖 MYSQL_PWD（配置优先级高于环境变量），导致 1045。
+CONN_ARGS=( --no-defaults --protocol=TCP -h "$CONN_HOST" -P "$DB_PORT" )
+log "mysqldump 客户端：$(mysqldump --no-defaults --version 2>/dev/null | head -1)"
 
 # 单库恢复不应带 GTID 集合；MySQL 8 默认导出表空间需要 PROCESS 权限，
 # 应用账号通常没有该权限，显式关闭。MariaDB 无对应选项，故都按能力探测。
