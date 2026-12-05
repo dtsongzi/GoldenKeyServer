@@ -81,13 +81,16 @@ if ! command -v gzip >/dev/null 2>&1; then
   exit 1
 fi
 
-# 本地连接走 socket（-h localhost）：与 server-setup.sh 创建的应用账号 'user'@'localhost' 一致；
-# 远程托管库才用 -h 地址 -P 端口。
-if [[ "$DB_HOST" == "localhost" || "$DB_HOST" == "127.0.0.1" ]]; then
-  CONN_ARGS=( -h localhost )
-else
-  CONN_ARGS=( -h "$DB_HOST" -P "$DB_PORT" )
+# 必须与 Node mysql2 的连接方式完全一致：始终走 TCP。
+# MySQL CLI 的 -h localhost 会强制走 unix socket，命中的是 'user'@'localhost'；
+# 而应用用 TCP 连 127.0.0.1，在 skip-name-resolve 环境里命中的是 'user'@'127.0.0.1' / '%'，
+# 两个账号口令可能不同，就会出现「应用正常但 mysqldump 1045 Access denied」。
+# 本地地址统一改写为 127.0.0.1 并显式 --protocol=TCP，远程库照常用 -h -P。
+CONN_HOST="$DB_HOST"
+if [[ "$CONN_HOST" == "localhost" ]]; then
+  CONN_HOST="127.0.0.1"
 fi
+CONN_ARGS=( --protocol=TCP -h "$CONN_HOST" -P "$DB_PORT" )
 
 # 单库恢复不应带 GTID 集合；MySQL 8 默认导出表空间需要 PROCESS 权限，
 # 应用账号通常没有该权限，显式关闭。MariaDB 无对应选项，故都按能力探测。
