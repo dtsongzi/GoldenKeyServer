@@ -31,5 +31,49 @@ const pool = mysql.createPool({
   dateStrings: true,
 });
 
+// 非破坏性升级：只补缺失的列和表，不 DROP、不改已有数据。
+// 用于已有环境未重跑 server-setup.sh 时，新代码也能正常工作。
+const EXTRA_COLUMNS = [
+  ['courses', 'unlimited_lessons', "TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名台账不再按课次限制'"],
+  ['courses', 'valid_months', "INT NOT NULL DEFAULT 0 COMMENT '有效期月数：0不限 3/6/12/24'"],
+  ['student_course_hours', 'unlimited_lessons', "TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名时由课程配置写入'"],
+  ['student_course_hours', 'valid_until', "DATE NULL COMMENT '有效期截止日；NULL=不限'"],
+];
+
+export async function ensureSchema() {
+  for (const [table, column, definition] of EXTRA_COLUMNS) {
+    const [rows] = await pool.query(
+      'SELECT COUNT(*) AS n FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME=?',
+      [table, column]
+    );
+    if (!Number(rows[0]?.n)) {
+      await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+      console.log(`[schema] 已补列 ${table}.${column}`);
+    }
+  }
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS subscribe_quota (
+      id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      member_id INT NOT NULL COMMENT '学员',
+      lesson_id INT NOT NULL COMMENT '课次',
+      template_key VARCHAR(20) NOT NULL COMMENT 'checkin/remind6h/remind2h',
+      quota INT NOT NULL DEFAULT 0 COMMENT '剩余可发送次数',
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY uk_quota (member_id, lesson_id, template_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='小程序订阅消息授权额度'
+  `);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS notification_log (
+      id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      member_id INT NOT NULL,
+      lesson_id INT NOT NULL,
+      kind VARCHAR(20) NOT NULL COMMENT 'remind6h/remind2h',
+      created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uk_notice (member_id, lesson_id, kind)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='通知发送去重记录'
+  `);
+}
+
 export default pool;
 export { pool };

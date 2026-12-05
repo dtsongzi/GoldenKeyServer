@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
-import pool from './db.js';
+import pool, { ensureSchema } from './db.js';
 import { mountLessons, setLessonStudents } from './lessons.js';
 import { configuredTemplates, grantQuota, startReminderScheduler } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
@@ -2588,6 +2588,9 @@ process.on('uncaughtException', (err) => {
 });
 
 const PORT = process.env.PORT || 3001;
+// 非破坏性补列/补表：已有环境缺新字段时自动补齐，绝不 DROP 表。
+// 必须 await 完成后再监听，避免请求先进来命中旧表结构。
+await ensureSchema().catch((e) => console.error('[schema] 自动补列失败：', e && e.message));
 // 建表不阻塞启动：数据库异常时业务接口照常可用，失败只打 warn
 ensureErrorLogsTable();
 // 运维监控表：同上，新代码先部署也能自动建表；每小时清理过期采集数据

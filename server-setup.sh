@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
 #
-# GoldenKey 服务端一键前置部署（环境准备 + 从零建表，正式环境单套）
+# GoldenKey 服务端一键前置部署（环境准备 + 建表/非破坏性升级，正式环境单套）
 # ============================================================
 # 对标 ReviewMaster 的 server-setup.sh：单文件自包含，建表 DDL 内联在本脚本中，
 # 不依赖任何外部 .sql 文件。在目标服务器（Ubuntu / Debian）上一次性完成：
 #   1. 基础工具 + Node.js + MySQL/MariaDB + PM2（各自可用 SKIP_* 跳过）
 #   2. 数据库 goldenkey 与最小权限账号 goldenkey（只授权它自己的库）
-#   3. 从零建表：DROP 当前库全部表 → 用本脚本内联的 DDL 重建 → 建管理员账号
-#      GoldenKey 开发阶段不做增量迁移，表结构永远以本脚本内联的 DDL 为准；
-#      重跑本脚本会清空业务数据，请只在初始化/重置时执行。
+#   3. 表结构：默认非破坏性——只补缺失列/缺失表，绝不 DROP、不改已有数据；
+#      空库首次安装或显式 RESET_DB=1 时才用内联 DDL 重建（会清空业务数据）。
 #   4. 生成 AUTH_SECRET / ADMIN_PASSWORD 并持久化（重跑沿用旧值，无需反复改 GitHub）
 #   5. 创建部署目录 /opt/GoldenKeyServer 并统一 chown 给部署用户
 #   6. 打印需要填入 GitHub Secrets 的清单（只有正式环境；留空项需自行填写）
@@ -38,13 +37,14 @@
 #   SKIP_NODE=1        跳过 Node.js 安装
 #   SKIP_MYSQL=1       跳过 MySQL 安装及建库建账号（外部托管数据库时用，仍会执行建表）
 #   SKIP_PM2=1         跳过 PM2 安装
-#   SKIP_DB_INIT=1     跳过 DROP + 建表（只想装环境时用）
+#   SKIP_DB_INIT=1     跳过建表与非破坏性升级（只想装环境时用）
+#   RESET_DB=1         显式清空并重建全部表（破坏性，默认关闭；仅用于初始化/重置）
 #
 # 安全说明：
 #   - 既有数据库绝不重装、不改 root 密码/认证方式（保护服务器上其他服务）
 #   - 应用账号只授权自己的库，不给全局权限
 #   - 口令/令牌不在终端回显明文，只输出长度；明文统一存 ${SECRET_FILE}（权限 600）
-#   - 本脚本会 DROP 业务表，属于破坏性初始化；执行前请确认目标库无误
+#   - 默认重跑脚本不会 DROP 任何业务表；如需清库必须显式 RESET_DB=1
 # ============================================================
 
 set -euo pipefail
@@ -284,20 +284,31 @@ else
     exit 1
   fi
 
-  # 关外键检查后 DROP 当前库全部表；information_schema 拼出 DROP 语句，避免依赖表名顺序
-  DROP_SQL="$(mysql "${APP_CONN[@]}" -N -B -e \
-    "SELECT CONCAT('DROP TABLE IF EXISTS \`', TABLE_NAME, '\`;') FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_TYPE='BASE TABLE'" 2>/dev/null || true)"
-  mysql "${APP_CONN[@]}" "$DB_NAME" <<SQL
+  # 默认非破坏性：绝不 DROP 表。只有显式 RESET_DB=1（或空库首次安装）才重建。
+  TABLE_COUNT="$(mysql "${APP_CONN[@]}" -N -B -e \
+    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_TYPE='BASE TABLE'" 2>/dev/null || echo 0)"
+  if [[ "${RESET_DB:-0}" == "1" ]]; then
+    warn "RESET_DB=1：将 DROP 当前库全部表，业务数据不可恢复"
+    DROP_SQL="$(mysql "${APP_CONN[@]}" -N -B -e \
+      "SELECT CONCAT('DROP TABLE IF EXISTS \`', TABLE_NAME, '\`;') FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_TYPE='BASE TABLE'" 2>/dev/null || true)"
+    mysql "${APP_CONN[@]}" "$DB_NAME" <<SQL
 SET FOREIGN_KEY_CHECKS = 0;
 ${DROP_SQL}
 SET FOREIGN_KEY_CHECKS = 1;
 SQL
-  TABLE_COUNT="$(mysql "${APP_CONN[@]}" -N -B -e \
-    "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_TYPE='BASE TABLE'" 2>/dev/null || echo 0)"
-  log "已 DROP 当前库全部表（原 ${TABLE_COUNT} 张）"
+    log "已 DROP 当前库全部表（原 ${TABLE_COUNT} 张）"
+    RUN_DDL=1
+  elif [[ "$TABLE_COUNT" == "0" ]]; then
+    log "当前库为空，执行首次建表"
+    RUN_DDL=1
+  else
+    log "检测到 ${TABLE_COUNT} 张已有表：跳过 DROP 与重建，仅执行非破坏性补列/补表"
+    RUN_DDL=0
+  fi
 
-  # ===== 表结构唯一来源：内联 DDL，DROP 后按此重建 =====
+  # ===== 表结构唯一来源：内联 DDL（首次安装 / RESET_DB=1 时执行） =====
   # 用带引号的 <<'SQL'，保证中文注释、单引号、括号等原样传给 MySQL，不被 shell 展开。
+  if [[ "$RUN_DDL" == "1" ]]; then
   mysql "${APP_CONN[@]}" "$DB_NAME" <<'SQL'
 SET NAMES utf8mb4;
 
@@ -617,6 +628,83 @@ ALTER TABLE admin_users
   ADD CONSTRAINT fk_au_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE SET NULL,
   ADD CONSTRAINT fk_au_member FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL;
 SQL
+  else
+    # 非破坏性升级：只补缺失列与缺失表，不 DROP、不改已有数据。
+    for spec in \
+      "courses|unlimited_lessons|TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名台账不再按课次限制'" \
+      "courses|valid_months|INT NOT NULL DEFAULT 0 COMMENT '有效期月数：0不限 3/6/12/24'" \
+      "student_course_hours|unlimited_lessons|TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名时由课程配置写入'" \
+      "student_course_hours|valid_until|DATE NULL COMMENT '有效期截止日；NULL=不限'"; do
+      IFS='|' read -r t_name c_name c_def <<< "$spec"
+      col_count="$(mysql "${APP_CONN[@]}" -N -B -e \
+        "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_NAME='$t_name' AND COLUMN_NAME='$c_name'" 2>/dev/null || echo 0)"
+      if [[ "$col_count" == "0" ]]; then
+        mysql "${APP_CONN[@]}" "$DB_NAME" -e "ALTER TABLE \`$t_name\` ADD COLUMN \`$c_name\` $c_def"
+        log "已补列 ${t_name}.${c_name}"
+      fi
+    done
+    mysql "${APP_CONN[@]}" "$DB_NAME" <<'SQL'
+CREATE TABLE IF NOT EXISTS subscribe_quota (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  member_id INT NOT NULL COMMENT '学员',
+  lesson_id INT NOT NULL COMMENT '课次',
+  template_key VARCHAR(20) NOT NULL COMMENT 'checkin/remind6h/remind2h',
+  quota INT NOT NULL DEFAULT 0 COMMENT '剩余可发送次数',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_quota (member_id, lesson_id, template_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='小程序订阅消息授权额度';
+CREATE TABLE IF NOT EXISTS notification_log (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  member_id INT NOT NULL,
+  lesson_id INT NOT NULL,
+  kind VARCHAR(20) NOT NULL COMMENT 'remind6h/remind2h',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_notice (member_id, lesson_id, kind)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='通知发送去重记录';
+CREATE TABLE IF NOT EXISTS api_request_logs (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  method VARCHAR(10) NOT NULL,
+  path VARCHAR(500) NOT NULL,
+  duration_ms INT NOT NULL DEFAULT 0,
+  status SMALLINT NOT NULL DEFAULT 0,
+  role VARCHAR(32) NOT NULL DEFAULT '',
+  user_id VARCHAR(64) NOT NULL DEFAULT '',
+  ip VARCHAR(64) NOT NULL DEFAULT '',
+  created_at DATETIME(3) NOT NULL,
+  KEY idx_api_created (created_at),
+  KEY idx_api_path_created (path(120), created_at),
+  KEY idx_api_duration (duration_ms)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='接口耗时与状态码采集（定期清理）';
+CREATE TABLE IF NOT EXISTS track_events (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  event VARCHAR(64) NOT NULL COMMENT '事件名',
+  source VARCHAR(20) NOT NULL DEFAULT 'admin' COMMENT '来源：admin/miniprogram',
+  page VARCHAR(500) NOT NULL DEFAULT '',
+  session_id VARCHAR(64) NOT NULL DEFAULT '',
+  role VARCHAR(32) NOT NULL DEFAULT '',
+  user_id VARCHAR(64) NOT NULL DEFAULT '',
+  props TEXT COMMENT '附加属性（JSON）',
+  ip VARCHAR(64) NOT NULL DEFAULT '',
+  created_at DATETIME(3) NOT NULL,
+  KEY idx_track_created (created_at),
+  KEY idx_track_event_created (event, created_at),
+  KEY idx_track_source_created (source, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='前端/小程序埋点事件';
+CREATE TABLE IF NOT EXISTS admin_audit_logs (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  operator VARCHAR(64) NOT NULL DEFAULT '',
+  role VARCHAR(32) NOT NULL DEFAULT '',
+  action VARCHAR(64) NOT NULL,
+  target VARCHAR(255) NOT NULL DEFAULT '',
+  details TEXT,
+  ip VARCHAR(64) NOT NULL DEFAULT '',
+  created_at DATETIME NOT NULL,
+  KEY idx_audit_created (created_at),
+  KEY idx_audit_action (action, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='管理员敏感操作审计';
+SQL
+  fi
 
   # 管理员账号（系统可登录的最低要求，不属于演示数据）
   # 初始密码以 scrypt 哈希入库（格式与 auth.js 的 hashPassword 完全一致）。
@@ -625,12 +713,16 @@ SQL
   [[ -n "$ADMIN_PASSWORD" ]] || ADMIN_PASSWORD="$(gen_pwd)"
   ADMIN_HASH="$(node -e 'const c=require("node:crypto");const s=c.randomBytes(16);const h=c.scryptSync(String(process.argv[1]||""),s,32);process.stdout.write("scrypt$"+s.toString("hex")+"$"+h.toString("hex"))' "$ADMIN_PASSWORD")"
   mysql "${APP_CONN[@]}" "$DB_NAME" -e \
-    "INSERT INTO admin_users (username, password, role) VALUES ($(sql_quote "$ADMIN_USERNAME"), $(sql_quote "$ADMIN_HASH"), 'admin')"
+    "INSERT IGNORE INTO admin_users (username, password, role) VALUES ($(sql_quote "$ADMIN_USERNAME"), $(sql_quote "$ADMIN_HASH"), 'admin')"
 
   NEW_COUNT="$(mysql "${APP_CONN[@]}" -N -B -e \
     "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_TYPE='BASE TABLE'" 2>/dev/null || echo 0)"
-  log "已按内联 DDL 重建 ${NEW_COUNT} 张表，并创建管理员账号 ${ADMIN_USERNAME}"
-  warn "业务数据已被清空（教师/课程/学员/排课等请在后台重新录入）"
+  if [[ "$RUN_DDL" == "1" ]]; then
+    log "已按内联 DDL 重建 ${NEW_COUNT} 张表，并创建管理员账号 ${ADMIN_USERNAME}"
+    warn "业务数据已被清空（教师/课程/学员/排课等请在后台重新录入）"
+  else
+    log "非破坏性升级完成：${NEW_COUNT} 张表与现有业务数据均已保留，缺失列/表已补齐"
+  fi
 fi
 
 # ---------- 6. 令牌/口令持久化 + PM2 + 部署目录 ----------
