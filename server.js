@@ -2586,7 +2586,10 @@ api.use((err, req, res, next) => {
   // 不再只有「服务器内部错误」这种无法排障的通用文案。完整 stack 仍只落服务端日志表。
   // 只回 err.message（截断），不回 stack/SQL 全文，避免泄露过多内部细节。
   const detail = err && err.message ? String(err.message).slice(0, 500) : '';
-  res.status(500).json({ error: '服务器内部错误', detail });
+  // 附带服务端调用栈，供前端/小程序上报到错误日志，避免只有一句「服务器内部错误」无法定位。
+  // 已在此处记录到 error_logs(source=server)，这里再随响应返回让前端那条日志也带上，便于在后台一处看全。
+  const serverStack = err && err.stack ? String(err.stack).slice(0, 2000) : '';
+  res.status(500).json({ error: '服务器内部错误', detail, stack: serverStack });
 });
 
 // 只有一个前缀：/goldenkey/api/*（网页端、小程序都走这里）

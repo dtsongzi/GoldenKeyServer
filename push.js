@@ -67,7 +67,8 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
     let targets = memberIds;
     if (req.user.role === 'teacher') {
       if (!req.user.teacherId) return res.status(403).json({ error: '教师账号未绑定教师档案' });
-      const [allowed] = await q(
+      // q() 返回的已是 rows 数组本身，不要再解构一层，否则拿到的是第一行对象、没有 .map。
+      const allowed = await q(
         `SELECT m.id FROM members m WHERE m.id IN (?) AND m.status=1 AND ${SCOPE_SQL}`,
         [memberIds, req.user.teacherId, req.user.teacherId]
       );
@@ -75,7 +76,7 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
       targets = memberIds.filter((id) => ok.has(id));
       if (!targets.length) return res.status(403).json({ error: '所选学员均不在您的课程范围内' });
     } else {
-      const [valid] = await q('SELECT id FROM members WHERE id IN (?) AND status=1', [memberIds]);
+      const valid = await q('SELECT id FROM members WHERE id IN (?) AND status=1', [memberIds]);
       const ok = new Set(valid.map((r) => Number(r.id)));
       targets = memberIds.filter((id) => ok.has(id));
     }
