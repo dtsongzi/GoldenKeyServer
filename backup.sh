@@ -89,10 +89,16 @@ else
   CONN_ARGS=( -h "$DB_HOST" -P "$DB_PORT" )
 fi
 
-# 单库恢复不应带 GTID 集合（MariaDB 的 mysqldump 没有该选项，按能力探测）
+# 单库恢复不应带 GTID 集合；MySQL 8 默认导出表空间需要 PROCESS 权限，
+# 应用账号通常没有该权限，显式关闭。MariaDB 无对应选项，故都按能力探测。
+# 注意：不能用 grep -q（提前退出会让 mysqldump 触发 SIGPIPE，配合 pipefail 误判）。
 GTID_ARG=()
-if mysqldump --help 2>/dev/null | grep -q -- '--set-gtid-purged'; then
+NO_TABLESPACES_ARG=()
+if mysqldump --help 2>/dev/null | grep -- '--set-gtid-purged' >/dev/null; then
   GTID_ARG=( --set-gtid-purged=OFF )
+fi
+if mysqldump --help 2>/dev/null | grep -- '--no-tablespaces' >/dev/null; then
+  NO_TABLESPACES_ARG=( --no-tablespaces )
 fi
 
 STAMP="$(date +%Y%m%d_%H%M%S)"
@@ -101,7 +107,7 @@ TMP="${FILE}.tmp"
 
 if [[ "$DRY_RUN" == "1" ]]; then
   log "DRY_RUN：将备份 ${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME} → ${FILE}"
-  echo "MYSQL_PWD=*** mysqldump ${CONN_ARGS[*]} ${GTID_ARG[*]} --single-transaction --quick --hex-blob --default-character-set=utf8mb4 -u ${DB_USER} ${DB_NAME} | gzip -c > ${TMP}"
+  echo "MYSQL_PWD=*** mysqldump ${CONN_ARGS[*]} ${GTID_ARG[*]} ${NO_TABLESPACES_ARG[*]} --single-transaction --quick --hex-blob --default-character-set=utf8mb4 -u ${DB_USER} ${DB_NAME} | gzip -c > ${TMP}"
   if [[ "$KEEP_DAYS" != "0" ]]; then
     echo "find ${BACKUP_DIR} -maxdepth 1 -type f -name '${DB_NAME}_*.sql.gz*' -mtime +${KEEP_DAYS} -print -delete"
   fi
@@ -113,7 +119,7 @@ chmod 700 "$BACKUP_DIR"
 
 log "开始备份 ${DB_USER}@${DB_HOST}:${DB_PORT}/${DB_NAME}"
 # 口令走环境变量，不出现在命令行/进程列表里
-if ! MYSQL_PWD="$DB_PASSWORD" mysqldump "${CONN_ARGS[@]}" "${GTID_ARG[@]}" \
+if ! MYSQL_PWD="$DB_PASSWORD" mysqldump "${CONN_ARGS[@]}" "${GTID_ARG[@]}" "${NO_TABLESPACES_ARG[@]}" \
     --single-transaction --quick --hex-blob \
     --default-character-set=utf8mb4 --skip-lock-tables \
     -u "$DB_USER" "$DB_NAME" | gzip -c > "$TMP"; then

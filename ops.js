@@ -399,8 +399,15 @@ export function mountOps(api, { authenticate, requireRole }) {
   // ---------- 数据备份：立即执行 ----------
   api.post('/api/admin/ops/backups', authenticate, requireRole('admin'), async (req, res) => {
     if (backupRunning) return res.status(409).json({ error: '已有备份任务正在执行，请稍后再试' });
-    if (!fs.existsSync(BACKUP_SCRIPT)) return res.status(503).json({ error: '备份脚本不存在：' + BACKUP_SCRIPT });
-    if (!backupDirWritable()) return res.status(503).json({ error: `备份目录不可写：${BACKUP_DIR}（请检查属主/权限）` });
+    if (!fs.existsSync(BACKUP_SCRIPT)) {
+      return res.status(503).json({ error: '备份脚本不存在：' + BACKUP_SCRIPT, detail: BACKUP_SCRIPT });
+    }
+    if (!backupDirWritable()) {
+      return res.status(503).json({ error: `备份目录不可写：${BACKUP_DIR}（请检查属主/权限）`, detail: BACKUP_DIR });
+    }
+    if (!commandExists('mysqldump')) {
+      return res.status(503).json({ error: '服务器未安装 mysqldump，无法备份', detail: '请先安装 mysql-client 或 mariadb-client' });
+    }
     backupRunning = true;
     const before = new Set(listBackups().map((b) => b.name));
     // 五个 MYSQL_* 由 .env 注入进程，backup.sh 显式传齐后不再依赖 root 密钥文件
@@ -415,17 +422,28 @@ export function mountOps(api, { authenticate, requireRole }) {
       if (finished) return;
       finished = true; clearTimeout(timer); backupRunning = false;
       recordAudit(req, 'backup_create', '', { ok: false, error: err.message });
-      if (!res.headersSent) res.status(500).json({ error: '备份进程启动失败：' + err.message });
+      if (!res.headersSent) res.status(500).json({
+        error: '备份进程启动失败：' + err.message,
+        detail: err.message,
+        output: output.slice(-2000),
+      });
     });
     child.on('close', (code) => {
       if (finished) return;
       finished = true; clearTimeout(timer); backupRunning = false;
       const created = listBackups().filter((b) => !before.has(b.name));
       const ok = code === 0 && created.length > 0;
-      recordAudit(req, 'backup_create', created[0]?.name || '', { ok, code, output: output.slice(-2000) });
+      const tail = output.slice(-2000);
+      recordAudit(req, 'backup_create', created[0]?.name || '', { ok, code, output: tail });
       if (!res.headersSent) {
-        if (ok) res.json({ ok: true, file: created[0].name, output: output.slice(-2000) });
-        else res.status(500).json({ error: `备份失败（退出码 ${code}）`, output: output.slice(-2000) });
+        if (ok) res.json({ ok: true, file: created[0].name, output: tail });
+        else {
+          // detail 会被前端带入错误日志上报；不能只回「退出码 1」，否则排障时看不到脚本真实输出
+          const detail = tail.trim() || (code === 0
+            ? '脚本执行成功，但备份目录未发现新文件（请检查 OPS_BACKUP_DIR 与脚本实际写入目录是否一致）'
+            : `脚本无输出，退出码 ${code}`);
+          res.status(500).json({ error: `备份失败（退出码 ${code}）`, detail, output: tail });
+        }
       }
     });
   });
