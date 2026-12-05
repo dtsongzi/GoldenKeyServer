@@ -190,13 +190,25 @@ export async function sendSubscribe(memberId, lessonId, key, ctx) {
     if (!Object.keys(data).length) return false;
     const result = await httpPost(
       `https://api.weixin.qq.com/cgi-bin/message/subscribe/send?access_token=${encodeURIComponent(token)}`,
-      { touser: members[0].openid, template_id: templateId, page: ctx.page || 'pages/bookings/bookings', data }
+      {
+        touser: members[0].openid,
+        template_id: templateId,
+        page: ctx.page || 'pages/bookings/bookings',
+        miniprogram_state: process.env.WX_MINIPROGRAM_STATE || 'formal',
+        lang: 'zh_CN',
+        data,
+      }
     );
-    if (!(result && result.errcode === 0)) return false;
+    if (!(result && result.errcode === 0)) {
+      // 微信侧失败必须留痕：模板字段缺失通常是 47003，模板 ID 不匹配是 40037。
+      console.error('[subscribe] send failed', { key, memberId, lessonId, templateId, result });
+      return false;
+    }
     // 发送成功才扣额度，避免模板字段不匹配等失败白白浪费学生授权
     await consumeQuota(memberId, lessonId, key);
     return true;
-  } catch {
+  } catch (e) {
+    console.error('[subscribe] send exception', { key, memberId, lessonId, error: e && e.message });
     return false;
   }
 }

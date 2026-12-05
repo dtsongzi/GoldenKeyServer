@@ -87,8 +87,12 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
     for (const memberId of targets) {
       await writeMessage(null, memberId, 'admin_push', title, content, null);
       if (configured) {
+        // 模板字段必须全部给出，否则微信返回 47003（data.xxx is empty），只有站内消息能收到。
+        // messageData 会按 WX_TMPL_FIELDS 只取当前模板需要的字段，多余字段自动忽略。
         const ok = await sendSubscribe(memberId, 0, templateKey, {
-          course: title, time: now, detail: content, page,
+          course: title, time: now,
+          place: '详见站内消息', teacher: '详见站内消息', duration: '详见站内消息',
+          detail: content, page,
         });
         if (ok) wxSent++; else wxFailed++;
       }
