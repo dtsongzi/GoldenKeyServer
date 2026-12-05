@@ -461,8 +461,9 @@ export function mountLessons(app, { q, authenticate }) {
     const [row] = await q('SELECT * FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
     if (!checkOwner(req, row)) return res.status(403).json({ error: '只能修改自己名下的课程' });
-    const [checkedRow] = await q('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [row.id]);
-    if (checkedRow.length) return res.status(400).json({ error: '已打卡课程不允许修改，请先撤销打卡' });
+    // q() 对 SELECT 直接返回 rows 数组，不能再解构；否则未打卡时取到 undefined，读 length 会 500。
+    const checkedRows = await q('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [row.id]);
+    if (checkedRows.length) return res.status(400).json({ error: '已打卡课程不允许修改，请先撤销打卡' });
     const b = req.body || {};
     // 教师端不允许把课程改派给别的教师
     if (req.user.role === 'teacher') delete b.teacher_id;
@@ -516,8 +517,9 @@ export function mountLessons(app, { q, authenticate }) {
     const [row] = await q('SELECT id,teacher_id FROM lessons WHERE id=?', [req.params.id]);
     if (!row) return res.status(404).json({ error: '课程不存在' });
     if (!checkOwner(req, row)) return res.status(403).json({ error: '只能删除自己名下的课程' });
-    const [checkedRow] = await q('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [row.id]);
-    if (checkedRow.length) return res.status(400).json({ error: '已打卡课程不允许删除，请先撤销打卡' });
+    // 同上：q() 返回 rows 数组，未打卡时是空数组而不是 [undefined]。
+    const checkedRows = await q('SELECT 1 FROM lesson_checkins WHERE lesson_id=? LIMIT 1', [row.id]);
+    if (checkedRows.length) return res.status(400).json({ error: '已打卡课程不允许删除，请先撤销打卡' });
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
