@@ -115,7 +115,8 @@ export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
   if (!keys.length) return { granted: 0 };
   const targets = lessons.length ? lessons : [0];
   const rows = [];
-  for (const lessonId of targets) for (const key of keys) rows.push([memberId, lessonId, key]);
+  // 每行必须与下面的列清单一一对应：member_id, lesson_id, template_key, quota。
+  for (const lessonId of targets) for (const key of keys) rows.push([memberId, lessonId, key, 1]);
   await pool.query(
     `INSERT INTO subscribe_quota (member_id,lesson_id,template_key,quota) VALUES ?
      ON DUPLICATE KEY UPDATE quota = LEAST(quota + 1, 20)`,
