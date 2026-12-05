@@ -96,6 +96,40 @@ export function configuredTemplates() {
   return TEMPLATE_KEYS.filter((k) => ids[k]).map((key) => ({ key, templateId: ids[key] }));
 }
 
+// 管理后台「消息推送」用：把模板占位一一拆成可填写的输入项。
+// 顺序与微信模板字段一致，label 用业务语义，code 是实际下发给微信的 thing5/time19 等键。
+const FIELD_META = {
+  course: { label: '课程名称' },
+  time: { label: '上课时间', type: 'time' },
+  place: { label: '上课地点' },
+  teacher: { label: '上课教师' },
+  duration: { label: '学习时长' },
+  detail: { label: '备注说明' },
+};
+const TEMPLATE_FIELD_ORDER = {
+  checkin: ['course', 'duration', 'detail'],
+  remind6h: ['course', 'time', 'place', 'teacher', 'detail'],
+  remind2h: ['course', 'time', 'place', 'teacher', 'detail'],
+};
+const FIELD_LABEL_OVERRIDE = { checkin: { detail: '温馨提示' } };
+
+export function templateFields(key) {
+  const map = fieldMapping()[key] || {};
+  return (TEMPLATE_FIELD_ORDER[key] || [])
+    .filter((name) => !!map[name])
+    .map((name) => {
+      const code = map[name];
+      const isTime = /^(time|date)\d+$/.test(code);
+      return {
+        name,
+        code,
+        label: (FIELD_LABEL_OVERRIDE[key] || {})[name] || FIELD_META[name]?.label || name,
+        type: FIELD_META[name]?.type || (isTime ? 'time' : 'text'),
+        maxLength: isTime ? null : 20,
+      };
+    });
+}
+
 // 学生授权后记账：一次授权只够发一条。
 // lessonIds 非空 → 记到具体课次；为空 → 记通用额度（lesson_id=0），覆盖该学员后续所有课次。
 // 发送时优先扣课次专属额度，没有再扣通用额度；notification_log 仍保证每节课每种提醒只发一次。

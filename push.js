@@ -1,6 +1,6 @@
 // 管理后台消息推送：给指定学员发送站内消息（必达）+ 微信订阅消息（按通用额度尝试）。
 // 权限：管理员可给全部学员发；教师只能给「报名通过本人课程」或「已进入本人课次名单」的学员发。
-import { configuredTemplates, writeMessage, sendSubscribe } from './notifications.js';
+import { configuredTemplates, templateFields, writeMessage, sendSubscribe } from './notifications.js';
 
 const LABELS = {
   checkin: '学员考勤通知',
@@ -9,11 +9,6 @@ const LABELS = {
 };
 
 const page = 'pages/messages/messages';
-
-function timeText(d = new Date()) {
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-}
 
 // 教师可见学员条件：报名本人已上架课程（status=1）或已进入本人课次名单。
 const SCOPE_SQL = `(
@@ -32,10 +27,11 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
   const guard = [authenticate, requireRole('admin', 'teacher')];
 
   // 可选模板：三个模板都列出，configured=false 表示服务端未配置模板 ID，只能写站内消息。
+  // fields 与微信模板占位一一对应，管理后台据此动态生成输入框，不再用默认值填充。
   api.get(`${base}/templates`, ...guard, (req, res) => {
     const configured = new Set(configuredTemplates().map((t) => t.key));
     res.json(Object.keys(LABELS).map((key) => ({
-      key, label: LABELS[key], configured: configured.has(key),
+      key, label: LABELS[key], configured: configured.has(key), fields: templateFields(key),
     })));
   });
 
@@ -56,12 +52,24 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
     const memberIds = [...new Set((Array.isArray(req.body?.memberIds) ? req.body.memberIds : [])
       .map(Number).filter(Boolean))];
     const templateKey = String(req.body?.templateKey || '');
-    const title = String(req.body?.title || '').trim().slice(0, 120);
-    const content = String(req.body?.content || '').trim().slice(0, 2000);
+    const inputFields = (req.body?.fields && typeof req.body.fields === 'object' && !Array.isArray(req.body.fields))
+      ? req.body.fields : {};
     if (!memberIds.length) return res.status(400).json({ error: '请至少选择一名学员' });
     if (memberIds.length > 100) return res.status(400).json({ error: '单次最多选择 100 名学员' });
     if (!LABELS[templateKey]) return res.status(400).json({ error: '无效的模板类型' });
-    if (!title || !content) return res.status(400).json({ error: '请填写通知标题和内容' });
+    // 自定义推送：每个模板占位都必须由用户输入，服务端不做默认值，也不静默截断。
+    const defs = templateFields(templateKey);
+    if (!defs.length) return res.status(400).json({ error: '模板字段未配置，请先在 WX_TMPL_FIELDS 中配置' });
+    const values = {};
+    for (const f of defs) {
+      const v = String(inputFields[f.name] ?? '').trim();
+      if (!v) return res.status(400).json({ error: `请填写${f.label}` });
+      if (f.maxLength && v.length > f.maxLength) return res.status(400).json({ error: `${f.label}最多 ${f.maxLength} 字` });
+      values[f.name] = v;
+    }
+    // 站内消息同步展示用户填写的每一项，标题取课程名称（无课程字段时取第一项）。
+    const title = String(values.course || values[defs[0].name] || '').slice(0, 120);
+    const content = defs.map((f) => `${f.label}：${values[f.name]}`).join('\n').slice(0, 2000);
 
     // 服务端二次校验学员范围，避免绕过前端给他人课程的学员推送。
     let targets = memberIds;
@@ -82,23 +90,17 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
     }
 
     const configured = configuredTemplates().some((t) => t.key === templateKey);
-    const now = timeText();
     let wxSent = 0, wxFailed = 0;
     for (const memberId of targets) {
       await writeMessage(null, memberId, 'admin_push', title, content, null);
       if (configured) {
-        // 模板字段必须全部给出，否则微信返回 47003（data.xxx is empty），只有站内消息能收到。
-        // messageData 会按 WX_TMPL_FIELDS 只取当前模板需要的字段，多余字段自动忽略。
-        const ok = await sendSubscribe(memberId, 0, templateKey, {
-          course: title, time: now,
-          place: '详见站内消息', teacher: '详见站内消息', duration: '详见站内消息',
-          detail: content, page,
-        });
+        // 用户填什么就发什么；messageData 按 WX_TMPL_FIELDS 映射到对应占位键。
+        const ok = await sendSubscribe(memberId, 0, templateKey, { ...values, page });
         if (ok) wxSent++; else wxFailed++;
       }
     }
     recordAudit(req, 'push_send', '', {
-      templateKey, title, total: targets.length, wxSent, wxFailed,
+      templateKey, title, fields: values, total: targets.length, wxSent, wxFailed,
       skipped: memberIds.length - targets.length, configured,
     });
     res.json({
