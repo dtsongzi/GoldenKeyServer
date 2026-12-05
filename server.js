@@ -3,7 +3,7 @@ import cors from 'cors';
 import crypto from 'crypto';
 import pool, { ensureSchema } from './db.js';
 import { mountLessons, setLessonStudents } from './lessons.js';
-import { configuredTemplates, grantQuota, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
+import { configuredTemplates, grantQuota, loadTemplateConfig, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
 import { mountSemesters, ensureCourseHours, rollbackLessonHoursBatch } from './semesters.js';
@@ -2613,6 +2613,8 @@ const PORT = process.env.PORT || 3001;
 // 非破坏性补列/补表：已有环境缺新字段时自动补齐，绝不 DROP 表。
 // 必须 await 完成后再监听，避免请求先进来命中旧表结构。
 await ensureSchema().catch((e) => console.error('[schema] 自动补列失败：', e && e.message));
+// 模板配置以管理后台为准；DB 读取失败时继续用环境变量兜底，不阻塞启动。
+await loadTemplateConfig().catch((e) => console.error('[template-config] 加载失败，暂用环境变量：', e && e.message));
 // 建表不阻塞启动：数据库异常时业务接口照常可用，失败只打 warn
 ensureErrorLogsTable();
 // 运维监控表：同上，新代码先部署也能自动建表；每小时清理过期采集数据

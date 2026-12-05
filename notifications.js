@@ -1,20 +1,60 @@
 // 通知中心：站内消息 + 微信小程序订阅消息 + 课前定时提醒。
-// 订阅消息模板 ID 由环境变量配置（见 .env.example）；未配置时只写站内消息，不影响主流程。
+// 模板 ID/字段映射优先读管理后台配置（notification_templates 表），环境变量仅作首次部署兜底。
 import https from 'node:https';
 import pool from './db.js';
 
 const TEMPLATE_KEYS = ['checkin', 'remind6h', 'remind2h'];
+const ENV_TEMPLATE_ID = {
+  checkin: 'WX_TMPL_CHECKIN',
+  remind6h: 'WX_TMPL_REMIND_6H',
+  remind2h: 'WX_TMPL_REMIND_2H',
+};
+let dbTemplateConfig = {};
+
+// 启动后从数据库加载一次；之后管理后台保存时直接更新内存缓存，无需重启。
+export async function loadTemplateConfig() {
+  const [rows] = await pool.query('SELECT template_key, template_id, field_map FROM notification_templates');
+  const next = {};
+  for (const r of rows || []) {
+    let fields = {};
+    try { fields = JSON.parse(r.field_map || '{}'); } catch { fields = {}; }
+    next[r.template_key] = { templateId: r.template_id || '', fields };
+  }
+  dbTemplateConfig = next;
+}
+
+export async function saveTemplateConfig(config, adminId = null) {
+  for (const key of TEMPLATE_KEYS) {
+    const item = (config && config[key]) || {};
+    const templateId = String(item.templateId || '').trim();
+    const fields = (item.fields && typeof item.fields === 'object') ? item.fields : {};
+    dbTemplateConfig[key] = { templateId, fields: { ...fields } };
+    await pool.query(
+      `INSERT INTO notification_templates (template_key, template_id, field_map, updated_by)
+       VALUES (?,?,?,?)
+       ON DUPLICATE KEY UPDATE template_id=VALUES(template_id), field_map=VALUES(field_map), updated_by=VALUES(updated_by)`,
+      [key, templateId, JSON.stringify(fields), adminId || null]
+    );
+  }
+}
 
 function templateIds() {
-  return {
-    checkin: process.env.WX_TMPL_CHECKIN || '',
-    remind6h: process.env.WX_TMPL_REMIND_6H || '',
-    remind2h: process.env.WX_TMPL_REMIND_2H || '',
-  };
+  const result = {};
+  for (const key of TEMPLATE_KEYS) {
+    result[key] = dbTemplateConfig[key]?.templateId || process.env[ENV_TEMPLATE_ID[key]] || '';
+  }
+  return result;
 }
 
 function fieldMapping() {
-  try { return JSON.parse(process.env.WX_TMPL_FIELDS || '{}'); } catch { return {}; }
+  let envMap = {};
+  try { envMap = JSON.parse(process.env.WX_TMPL_FIELDS || '{}'); } catch { envMap = {}; }
+  const result = {};
+  for (const key of TEMPLATE_KEYS) {
+    // DB 中的每一项（包括空串）都会覆盖环境变量，允许管理员显式停用某个占位。
+    result[key] = { ...(envMap[key] || {}), ...(dbTemplateConfig[key]?.fields || {}) };
+  }
+  return result;
 }
 
 // 模板字段映射由 WX_TMPL_FIELDS 按 key 配置，例如：
@@ -113,21 +153,33 @@ const TEMPLATE_FIELD_ORDER = {
 };
 const FIELD_LABEL_OVERRIDE = { checkin: { detail: '温馨提示' } };
 
-export function templateFields(key) {
+// 配置编辑器用：列出模板应有的全部字段（即使还没配占位），code 为空表示待配置。
+export function templateFieldMeta(key) {
   const map = fieldMapping()[key] || {};
-  return (TEMPLATE_FIELD_ORDER[key] || [])
-    .filter((name) => !!map[name])
-    .map((name) => {
-      const code = map[name];
-      const isTime = /^(time|date)\d+$/.test(code);
-      return {
-        name,
-        code,
-        label: (FIELD_LABEL_OVERRIDE[key] || {})[name] || FIELD_META[name]?.label || name,
-        type: FIELD_META[name]?.type || (isTime ? 'time' : 'text'),
-        maxLength: isTime ? null : 20,
-      };
-    });
+  return (TEMPLATE_FIELD_ORDER[key] || []).map((name) => {
+    const code = map[name] || '';
+    const isTime = /^(time|date)\d+$/.test(code);
+    return {
+      name,
+      code,
+      label: (FIELD_LABEL_OVERRIDE[key] || {})[name] || FIELD_META[name]?.label || name,
+      type: FIELD_META[name]?.type || (isTime ? 'time' : 'text'),
+      maxLength: isTime ? null : 20,
+    };
+  });
+}
+
+// 发送表单用：只返回已配置占位的字段，避免给微信下发空字段。
+export function templateFields(key) {
+  return templateFieldMeta(key).filter((f) => !!f.code);
+}
+
+export function templateFieldNames(key) {
+  return (TEMPLATE_FIELD_ORDER[key] || []).slice();
+}
+
+export function templateFieldMap(key) {
+  return { ...(fieldMapping()[key] || {}) };
 }
 
 // 学生授权后记账：一次授权只够发一条。

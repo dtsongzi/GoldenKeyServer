@@ -73,6 +73,17 @@ export async function ensureSchema() {
       UNIQUE KEY uk_notice (member_id, lesson_id, kind)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='通知发送去重记录'
   `);
+  // 管理后台「消息推送 → 模板配置」：DB 优先，WX_TMPL_* 环境变量作为首次部署兜底。
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS notification_templates (
+      template_key VARCHAR(20) NOT NULL PRIMARY KEY COMMENT 'checkin/remind6h/remind2h',
+      template_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT '微信订阅模板 ID',
+      field_map TEXT NULL COMMENT '字段映射 JSON：{"course":"thing5",...}',
+      updated_by INT NULL COMMENT '最后修改的管理员 user id',
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      UNIQUE KEY uk_tmpl_key (template_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='小程序订阅消息模板配置（管理后台可改）'
+  `);
 }
 
 export default pool;

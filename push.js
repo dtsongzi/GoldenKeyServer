@@ -1,6 +1,9 @@
 // 管理后台消息推送：给指定学员发送站内消息（必达）+ 微信订阅消息（按通用额度尝试）。
 // 权限：管理员可给全部学员发；教师只能给「报名通过本人课程」或「已进入本人课次名单」的学员发。
-import { configuredTemplates, templateFields, writeMessage, sendSubscribe } from './notifications.js';
+import {
+  configuredTemplates, templateFields, templateFieldMeta, templateFieldNames, templateFieldMap,
+  saveTemplateConfig, writeMessage, sendSubscribe,
+} from './notifications.js';
 
 const LABELS = {
   checkin: '学员考勤通知',
@@ -29,10 +32,44 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
   // 可选模板：三个模板都列出，configured=false 表示服务端未配置模板 ID，只能写站内消息。
   // fields 与微信模板占位一一对应，管理后台据此动态生成输入框，不再用默认值填充。
   api.get(`${base}/templates`, ...guard, (req, res) => {
-    const configured = new Set(configuredTemplates().map((t) => t.key));
+    const configured = new Map(configuredTemplates().map((t) => [t.key, t.templateId]));
     res.json(Object.keys(LABELS).map((key) => ({
-      key, label: LABELS[key], configured: configured.has(key), fields: templateFields(key),
+      key,
+      label: LABELS[key],
+      configured: configured.has(key),
+      templateId: configured.get(key) || '',
+      fieldMap: templateFieldMap(key),
+      fields: templateFields(key),
+      configFields: templateFieldMeta(key),
     })));
+  });
+
+  // 管理员配置模板 ID 与占位映射，保存后立即生效（内存缓存同步更新），无需改 Secrets 重新部署。
+  api.put(`${base}/template-config`, authenticate, requireRole('admin'), async (req, res) => {
+    const incoming = (req.body && req.body.templates && typeof req.body.templates === 'object')
+      ? req.body.templates : {};
+    const payload = {};
+    for (const key of Object.keys(LABELS)) {
+      const item = incoming[key] || {};
+      const templateId = String(item.templateId || '').trim();
+      if (templateId && !/^[A-Za-z0-9_-]{20,64}$/.test(templateId)) {
+        return res.status(400).json({ error: `${LABELS[key]}的模板 ID 格式不正确` });
+      }
+      const rawFields = (item.fields && typeof item.fields === 'object') ? item.fields : {};
+      const fields = {};
+      for (const name of templateFieldNames(key)) {
+        const code = String(rawFields[name] || '').trim();
+        if (!code) return res.status(400).json({ error: `请填写${LABELS[key]}的${name}占位字段` });
+        if (!/^(thing|time|date|number|phrase|enum|character_string)\d+$/.test(code)) {
+          return res.status(400).json({ error: `${name} 的占位格式不正确：${code}` });
+        }
+        fields[name] = code;
+      }
+      payload[key] = { templateId, fields };
+    }
+    await saveTemplateConfig(payload, req.user.uid);
+    recordAudit(req, 'push_template_config', '', { templates: payload });
+    res.json({ ok: true });
   });
 
   // 可选学员：管理员全部；教师仅本人课程相关学员（与 /api/teacher/students 口径一致）。
