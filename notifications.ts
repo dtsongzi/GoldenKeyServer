@@ -4,6 +4,14 @@ import https from 'node:https';
 import pool from './db.js';
 
 const TEMPLATE_KEYS = ['checkin', 'remind6h', 'remind2h'];
+export const REQUIRED_TEMPLATE_KEYS = TEMPLATE_KEYS;
+// 内置兜底模板 ID：配置缺失时补齐，保证订阅授权弹窗一次请求齐全。
+// 与 sync-github-secrets-goldenkey.sh、小程序 utils/config.ts 保持一致。
+const FALLBACK_TEMPLATE_ID = {
+  checkin: 'G1zqbS90A2EXxOjEuxV89j_N5QjijASCsDypAodFXrw',
+  remind6h: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
+  remind2h: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
+};
 const ENV_TEMPLATE_ID = {
   checkin: 'WX_TMPL_CHECKIN',
   remind6h: 'WX_TMPL_REMIND_6H',
@@ -136,6 +144,23 @@ export function configuredTemplates() {
   return TEMPLATE_KEYS.filter((k) => ids[k]).map((key) => ({ key, templateId: ids[key] }));
 }
 
+// 订阅授权必须用「齐全」的模板列表：配置缺失时用内置兜底补齐，再按 templateId 去重。
+// 考勤通知（checkin）与课前提醒（remind6h/remind2h 共用 ID）两类都要一次授权，
+// 否则只授权其中一类时，另一类消息会因无额度永远发不出去。
+export function subscribeTemplateList() {
+  const ids = templateIds();
+  const seen = new Set<string>();
+  const out: Array<{ key: string; templateId: string }> = [];
+  for (const key of TEMPLATE_KEYS) {
+    const id = ids[key] || FALLBACK_TEMPLATE_ID[key];
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push({ key, templateId: id });
+    }
+  }
+  return out;
+}
+
 // 管理后台「消息推送」用：把模板占位一一拆成可填写的输入项。
 // 顺序与微信模板字段一致，label 用业务语义，code 是实际下发给微信的 thing5/time19 等键。
 const FIELD_META = {
@@ -191,11 +216,14 @@ export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
   const lessons = [...new Set((Array.isArray(lessonIds) ? lessonIds : []).map(Number).filter(Boolean))];
   if (!memberId || !ids.length) return { granted: 0 };
   // 一个模板 ID 可对应多个 key（6h/2h 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
+  // 用齐全映射（配置缺失时补兜底 ID），保证学生授权兜底模板时也能正确记账。
   const byTemplate = new Map();
-  for (const [k, v] of Object.entries(templateIds())) {
-    if (!v) continue;
-    if (!byTemplate.has(v)) byTemplate.set(v, []);
-    byTemplate.get(v).push(k);
+  const effectiveIds = templateIds();
+  for (const key of TEMPLATE_KEYS) {
+    const id = effectiveIds[key] || FALLBACK_TEMPLATE_ID[key];
+    if (!id) continue;
+    if (!byTemplate.has(id)) byTemplate.set(id, []);
+    byTemplate.get(id).push(key);
   }
   const keys = [...new Set(ids.flatMap((id) => byTemplate.get(id) || []).filter((k) => TEMPLATE_KEYS.includes(k)))];
   if (!keys.length) return { granted: 0 };

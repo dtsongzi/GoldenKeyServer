@@ -3,7 +3,7 @@ import cors from 'cors';
 import crypto from 'crypto';
 import pool, { ensureSchema } from './db.js';
 import { mountLessons, setLessonStudents } from './lessons.js';
-import { configuredTemplates, grantQuota, loadTemplateConfig, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
+import { subscribeTemplateList, REQUIRED_TEMPLATE_KEYS, grantQuota, loadTemplateConfig, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
 import { mountSemesters, ensureCourseHours, rollbackLessonHoursBatch } from './semesters.js';
@@ -1751,24 +1751,22 @@ api.get('/api/app/records', authenticate, requireRole('student'), async (req, re
   res.json(rows.map((r) => ({ ...r, startText: hhmm(r.start_time), endText: hhmm(r.end_time) })));
 });
 
-// 小程序订阅消息：模板 ID 由服务端 env 下发，授权结果按课次记账；未配置模板时返回空数组。
+// 小程序订阅消息：下发齐全的模板 ID（配置缺失时用内置兜底补齐），授权结果按课次记账。
+// 6h/2h 共用日程提醒模板 ID，按 templateId 去重，避免小程序授权接口收到重复 ID。
 api.get('/api/app/subscribe/templates', authenticate, requireRole('student'), (req, res) => {
-  // 6h/2h 共用日程提醒模板 ID，按 templateId 去重后下发，避免小程序授权接口收到重复 ID。
-  const seen = new Set();
-  res.json(configuredTemplates().filter((t) => {
-    if (seen.has(t.templateId)) return false;
-    seen.add(t.templateId);
-    return true;
-  }));
+  res.json(subscribeTemplateList());
 });
-// 学员订阅状态：是否还有可用的订阅额度（任一模板 quota>0）。
+// 学员订阅状态：必须是「全部必备模板都有可用额度」才算订阅齐全。
+// 只授权其中一类（如仅考勤、未课前提醒）会导致另一类消息无额度发不出去，此时返回 false 继续引导补齐。
 // 报名/预约页进入时预取缓存，点击时在手势内同步判断是否要引导订阅。
 api.get('/api/app/subscribe/status', authenticate, requireRole('student'), async (req, res) => {
   const [rows] = await pool.query(
-    'SELECT 1 FROM subscribe_quota WHERE member_id=? AND quota>0 LIMIT 1',
+    'SELECT template_key FROM subscribe_quota WHERE member_id=? AND quota>0 GROUP BY template_key',
     [req.user.memberId]
   );
-  res.json({ subscribed: rows.length > 0 });
+  const have = new Set((rows || []).map((r) => r.template_key));
+  const missing = REQUIRED_TEMPLATE_KEYS.filter((k) => !have.has(k));
+  res.json({ subscribed: missing.length === 0, missing });
 });
 api.post('/api/app/subscribe/grant', authenticate, requireRole('student'), async (req, res) => {
   const lessonIds = Array.isArray(req.body?.lessonIds) ? req.body.lessonIds : [];
