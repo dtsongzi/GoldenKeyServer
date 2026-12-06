@@ -487,8 +487,16 @@ api.put('/api/admin/courses/:id', authenticate, requireRole('admin'), async (req
   );
   res.json({ ok: true });
 });
-// 管理员：删除
+// 管理员：删除课程
+// 已打卡课次不可变更：外键 fk_lesson_course 是 ON DELETE SET NULL，删课程会把已打卡课次的 course_id 抹成 NULL，
+// 等于变相变更了考勤依据。若被已打卡课次引用，先拒绝并提示撤销打卡。
 api.delete('/api/admin/courses/:id', authenticate, requireRole('admin'), async (req, res) => {
+  const [used] = await q(
+    `SELECT COUNT(*) c FROM lessons l JOIN lesson_checkins ck ON ck.lesson_id=l.id WHERE l.course_id=?`,
+    [req.params.id]
+  );
+  if (Number(used.c) > 0)
+    return res.status(400).json({ error: '该课程已被已打卡课次使用，请先撤销相关打卡后再删除' });
   await q('DELETE FROM courses WHERE id=?', [req.params.id]);
   res.json({ ok: true });
 });
@@ -877,8 +885,15 @@ api.put('/api/admin/classrooms/:id', authenticate, requireRole('admin'), async (
     throw e;
   }
 });
-// 删除教室：先解除统一数据源 lessons 的引用，避免历史课表丢失教室信息
+// 删除教室：先解除统一数据源 lessons 的引用，避免历史课表丢失教室信息。
+// 但已打卡课次的教室属于考勤依据，不允许被置空（含外键 ON DELETE SET NULL 的间接变更），先拒绝并提示撤销打卡。
 api.delete('/api/admin/classrooms/:id', authenticate, requireRole('admin'), async (req, res) => {
+  const [used] = await q(
+    `SELECT COUNT(*) c FROM lessons l JOIN lesson_checkins ck ON ck.lesson_id=l.id WHERE l.classroom_id=?`,
+    [req.params.id]
+  );
+  if (Number(used.c) > 0)
+    return res.status(400).json({ error: '该教室已被已打卡课次使用，请先撤销相关打卡后再删除' });
   await q('UPDATE lessons SET classroom_id=NULL WHERE classroom_id=?', [req.params.id]);
   await q('DELETE FROM classrooms WHERE id=?', [req.params.id]);
   res.json({ ok: true });
@@ -1100,11 +1115,13 @@ const LESSON_SELECT = `
          COALESCE(l.title, c.title) AS title,
          l.teacher_id, t.name AS teacher_name,
          l.classroom_id, cr.name AS classroom_name,
-         l.slot_date, l.start_time, l.end_time, l.remark, l.lesson_status
+         l.slot_date, l.start_time, l.end_time, l.remark, l.lesson_status,
+         ck.id AS checkin_id, ck.type AS checkin_type, ck.checked_at, ck.note AS checkin_note
   FROM lessons l
   LEFT JOIN courses c ON c.id=l.course_id
   LEFT JOIN teachers t ON t.id=l.teacher_id
-  LEFT JOIN classrooms cr ON cr.id=l.classroom_id`;
+  LEFT JOIN classrooms cr ON cr.id=l.classroom_id
+  LEFT JOIN lesson_checkins ck ON ck.lesson_id=l.id`;
 
 const normLessonTime = (t) => {
   const s = String(t || '').trim();
@@ -1146,6 +1163,11 @@ function shapeLesson(l, students: any[] = []) {
     end_time: normLessonTime(l.end_time),
     remark: l.remark || '',
     lesson_status: l.lesson_status || 'normal',
+    // 已打卡：排课页置灰且锁定编辑/删除，需先撤销打卡才能变更
+    checked: !!l.checkin_id,
+    checkinType: l.checkin_id ? String(l.checkin_type || 'normal') : '',
+    checkedAt: l.checked_at || null,
+    checkinNote: l.checkin_note || null,
     students: students.map((s) => ({ id: Number(s.id), name: s.name })),
     student_ids: students.map((s) => Number(s.id)),
   };
@@ -2064,27 +2086,48 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
       }
     }
 
-    // 4) 库里有、最终课表里没有的时段：删除课程及其学生/打卡关联，并通知被取消的学生
-    const delIds = existing.map((r) => r.id).filter((id) => !kept.has(id));
+    // 4) 库里有、最终课表里没有的时段：删除课程及其学生/打卡关联，并通知被取消的学生。
+    //    已打卡课次的整体锁定必须在这里兜底：即使它本次没有被提交（漏传/故意不传），
+    //    也绝不能删除——否则一次整表保存就能删掉已打卡课次及其打卡记录（fk_ck_lesson 级联），
+    //    与「已打卡不可覆盖/删除/变更，除非先撤销打卡」冲突。未提交的已打卡课次计入 locked。
+    const delIds = existing
+      .map((r) => r.id)
+      .filter((id) => {
+        if (kept.has(id)) return false;
+        if (checked.has(Number(id))) { kept.add(id); locked++; return false; }
+        return true;
+      });
     let canceled = 0;
     if (delIds.length) {
-      const [affected] = await conn.query(
-        `SELECT ls.member_id, ls.lesson_id, l.slot_date, l.start_time
-         FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
-         WHERE ls.lesson_id IN (?)`, [delIds]
+      // 纵深防御：删除前再查一次打卡记录（覆盖事务期间并发打卡的情况），已打卡的一律不删、不通知。
+      const [guardChecked] = await conn.query(
+        'SELECT DISTINCT lesson_id FROM lesson_checkins WHERE lesson_id IN (?)', [delIds]
       );
-      await rollbackLessonHoursBatch(delIds, conn);
-      await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [delIds]);
-      await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [delIds]);
-      await conn.query('DELETE FROM lessons WHERE id IN (?) AND teacher_id=?', [delIds, tid]);
-      for (const a of affected) {
-        await conn.query(
-          `INSERT INTO messages (member_id,type,title,content,related_id)
-           VALUES (?, 'booking_cancel', '课程安排已调整', ?, ?)`,
-          [a.member_id, `教师调整了 ${a.slot_date} ${hhmm(a.start_time)} 的课程安排，原课程已取消。`, a.lesson_id]
+      const guardSet = new Set(guardChecked.map((x: any) => Number(x.lesson_id)));
+      const safeDelIds = delIds.filter((id) => !guardSet.has(Number(id)));
+      const lockedByGuard = delIds.length - safeDelIds.length;
+      locked += lockedByGuard;
+      if (safeDelIds.length) {
+        const [affected] = await conn.query(
+          `SELECT ls.member_id, ls.lesson_id, l.slot_date, l.start_time
+           FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
+           WHERE ls.lesson_id IN (?)`, [safeDelIds]
         );
-        canceled++;
+        await rollbackLessonHoursBatch(safeDelIds, conn);
+        await conn.query('DELETE FROM lesson_students WHERE lesson_id IN (?)', [safeDelIds]);
+        await conn.query('DELETE FROM lesson_checkins WHERE lesson_id IN (?)', [safeDelIds]);
+        await conn.query('DELETE FROM lessons WHERE id IN (?) AND teacher_id=?', [safeDelIds, tid]);
+        for (const a of affected) {
+          await conn.query(
+            `INSERT INTO messages (member_id,type,title,content,related_id)
+             VALUES (?, 'booking_cancel', '课程安排已调整', ?, ?)`,
+            [a.member_id, `教师调整了 ${a.slot_date} ${hhmm(a.start_time)} 的课程安排，原课程已取消。`, a.lesson_id]
+          );
+          canceled++;
+        }
       }
+      delIds.length = 0;
+      delIds.push(...safeDelIds);
     }
 
     await conn.commit();

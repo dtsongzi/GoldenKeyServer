@@ -56,12 +56,14 @@ const SELECT_LESSON = `
   SELECT l.id, l.series_id, l.source, l.semester_id, s.name AS semester_name,
          l.course_id, COALESCE(l.title, c.title) AS title,
          l.teacher_id, t.name AS teacher_name, l.classroom_id, cr.name AS classroom_name,
-         l.slot_date, l.start_time, l.end_time, l.remark, l.lesson_status
+         l.slot_date, l.start_time, l.end_time, l.remark, l.lesson_status,
+         ck.id AS checkin_id, ck.type AS checkin_type, ck.checked_at, ck.note AS checkin_note
   FROM lessons l
   LEFT JOIN courses c ON c.id=l.course_id
   LEFT JOIN teachers t ON t.id=l.teacher_id
   LEFT JOIN classrooms cr ON cr.id=l.classroom_id
-  LEFT JOIN semesters s ON s.id=l.semester_id`;
+  LEFT JOIN semesters s ON s.id=l.semester_id
+  LEFT JOIN lesson_checkins ck ON ck.lesson_id=l.id`;
 
 async function listLessons(req, { from, to, teacherId, classroomId, studentId, status, semesterId }) {
   let sql = `${SELECT_LESSON} WHERE 1=1`;
@@ -80,7 +82,15 @@ async function listLessons(req, { from, to, teacherId, classroomId, studentId, s
   sql += ' ORDER BY l.slot_date, l.start_time, l.id';
   const rows = await pool.query(sql, p).then(([r]) => r);
   const sm = await studentsMap(rows.map((r) => r.id));
-  return rows.map((r) => ({ ...r, students: sm[r.id] || [] }));
+  // 已打卡标记：排课页据此置灰并锁定编辑/删除；只有撤销打卡（DELETE /api/checkins/:id）后才解除。
+  return rows.map((r) => ({
+    ...r,
+    checked: !!r.checkin_id,
+    checkinType: r.checkin_id ? String(r.checkin_type || 'normal') : '',
+    checkedAt: r.checked_at || null,
+    checkinNote: r.checkin_note || null,
+    students: sm[r.id] || [],
+  }));
 }
 
 // ---------- 冲突检测 ----------
