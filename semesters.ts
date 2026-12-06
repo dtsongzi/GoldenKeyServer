@@ -53,7 +53,7 @@ export async function ensureCourseHours(memberId, courseId) {
   const lessons = Number(c[0]?.total_lessons || 0);
   const unlimited = Number(c[0]?.unlimited_lessons || 0) === 1 ? 1 : 0;
   const months = Number(c[0]?.valid_months || 0);
-  let validUntil = null;
+  let validUntil: any = null;
   if (months > 0) {
     const d = new Date();
     d.setMonth(d.getMonth() + months);
@@ -75,7 +75,7 @@ export async function ensureCourseHours(memberId, courseId) {
 
 // 打卡 / 撤销打卡时增减课次台账：used_lessons +1/-1（对外口径），used_hours 同时按节时长累计（仅教师统计）。
 // 学员取消/教师取消不调用本函数，因此不扣学员课次数。
-export async function adjustUsedHoursByLesson(lessonId, direction, conn = null) {
+export async function adjustUsedHoursByLesson(lessonId, direction, conn: any = null) {
   // conn 由调用方传入时，所有语句都走同一事务连接（打卡/撤销打卡与台账累加必须原子）；
   // 未传则退回连接池，兼容手工修正等独立调用。
   const run = (sql, params) => conn ? conn.query(sql, params) : pool.query(sql, params);
@@ -247,7 +247,7 @@ export function mountSemesters(api, { authenticate, requireRole }) {
   // ---- 学生课程课时台账（管理员 / 教师） ----
   api.get('/api/admin/course-hours', ...staff, async (req, res) => {
     const where = ['1=1'];
-    const p = [];
+    const p: any[] = [];
     if (req.query.memberId) { where.push('h.member_id=?'); p.push(Number(req.query.memberId)); }
     if (req.query.courseId) { where.push('h.course_id=?'); p.push(Number(req.query.courseId)); }
     if (req.user.role === 'teacher') { where.push('c.teacher_id=?'); p.push(req.user.teacherId); }
@@ -276,8 +276,8 @@ export function mountSemesters(api, { authenticate, requireRole }) {
         return res.status(403).json({ error: '只能修改自己名下课程的课次数' });
       }
     }
-    const sets = [];
-    const vals = [];
+    const sets: any[] = [];
+    const vals: any[] = [];
     let bad = '';
     const intField = (key, column, label) => {
       if (b[key] == null) return;

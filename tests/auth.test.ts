@@ -2,7 +2,7 @@
 // 不依赖数据库，可直接 CI 跑。覆盖 P0「密码明文」修复的正确性。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { hashPassword, verifyPassword, isHashed } from '../auth.js';
+import { hashPassword, verifyPassword, isHashed } from '../auth.ts';
 
 test('hashPassword 产出 scrypt 格式且每次盐不同', () => {
   const a = hashPassword('123456');

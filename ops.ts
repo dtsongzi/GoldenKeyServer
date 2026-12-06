@@ -17,7 +17,7 @@ const BACKUP_NAME_RE = /^[A-Za-z0-9_]+_\d{8}_\d{6}\.sql\.gz$/;
 
 /** 归一化接口路径：去前缀/查询串、数字 id 折叠为 :id，便于聚合统计 */
 export function normalizeApiPath(input) {
-  let p = String(input || '').split('?')[0].split('#')[0];
+  let p = (String(input || '').split('?')[0] || '').split('#')[0] || '';
   p = p.replace(/^\/goldenkey(?=\/|$)/, '');
   p = p.replace(/\/\d+(?=\/|$)/g, '/:id');
   return p.replace(/\/+$/, '') || '/';
@@ -95,7 +95,7 @@ export async function cleanupOpsTables() {
 }
 
 /** 采集一次接口请求。所有异常都吞掉——监控不能拖垮业务。 */
-export function recordApiRequest({ method, path: rawPath, status, durationMs, role, userId, ip }) {
+export function recordApiRequest({ method, path: rawPath, status, durationMs, role, userId, ip }: any) {
   try {
     const p = normalizeApiPath(rawPath);
     if (p === '/api/track' || p === '/api/logs/report') return; // 避免自我观测与无限递归
@@ -112,7 +112,7 @@ export function recordApiRequest({ method, path: rawPath, status, durationMs, ro
 }
 
 /** 写一条埋点事件（公开上报接口与服务端主动埋点共用） */
-export async function recordTrack(input = {}) {
+export async function recordTrack(input: any = {}) {
   const event = String(input.event || '').trim().slice(0, 64);
   if (!event) return false;
   let props = '';
@@ -133,7 +133,7 @@ export async function recordTrack(input = {}) {
 }
 
 /** 敏感操作留痕；失败不阻断业务 */
-export function recordAudit(req, action, target = '', details = null) {
+export function recordAudit(req, action, target = '', details: any = null) {
   try {
     let text = '';
     if (details != null) {
@@ -150,7 +150,7 @@ export function recordAudit(req, action, target = '', details = null) {
 }
 
 function clientIp(req) {
-  const fwd = String(req?.headers?.['x-forwarded-for'] || '').split(',')[0].trim();
+  const fwd = (String(req?.headers?.['x-forwarded-for'] || '').split(',')[0] || '').trim();
   return fwd || String(req?.ip || req?.socket?.remoteAddress || '');
 }
 
@@ -283,7 +283,7 @@ export function mountOps(api, { authenticate, requireRole }) {
   api.get('/api/admin/ops/api-stats', authenticate, requireRole('admin'), async (req, res) => {
     const hours = intIn(req.query.hours, [1, 6, 24, 72, 168, 720], 24);
     const kw = String(req.query.keyword || '').trim().slice(0, 120);
-    const where = 'created_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)';
+    let where = 'created_at >= DATE_SUB(NOW(), INTERVAL ? HOUR)';
     const params = [hours];
     if (kw) { where += ' AND path LIKE ?'; params.push('%' + kw + '%'); }
     const [rows] = await pool.query(
@@ -337,8 +337,8 @@ export function mountOps(api, { authenticate, requireRole }) {
   api.get('/api/admin/ops/tracks', authenticate, requireRole('admin'), async (req, res) => {
     const page = Math.max(1, Number(req.query.page) || 1);
     const pageSize = Math.min(200, Math.max(1, Number(req.query.pageSize) || 20));
-    const where = [];
-    const params = [];
+    const where: any[] = [];
+    const params: any[] = [];
     const event = String(req.query.event || '').trim();
     const source = String(req.query.source || '');
     if (event) { where.push('event = ?'); params.push(event.slice(0, 64)); }
@@ -436,7 +436,7 @@ export function mountOps(api, { authenticate, requireRole }) {
       const tail = output.slice(-2000);
       recordAudit(req, 'backup_create', created[0]?.name || '', { ok, code, output: tail });
       if (!res.headersSent) {
-        if (ok) res.json({ ok: true, file: created[0].name, output: tail });
+        if (ok) res.json({ ok: true, file: created[0]?.name || '', output: tail });
         else {
           // detail 会被前端带入错误日志上报；不能只回「退出码 1」，否则排障时看不到脚本真实输出
           const detail = tail.trim() || (code === 0

@@ -1,7 +1,7 @@
 // 运维监控纯函数测试：不依赖数据库，可直接 node --test tests/ops.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeApiPath, isSafeBackupName } from '../ops.js';
+import { normalizeApiPath, isSafeBackupName } from '../ops.ts';
 
 test('接口路径归一化：去前缀与查询串，数字 id 折叠', () => {
   assert.equal(normalizeApiPath('/goldenkey/api/admin/courses/123/detail?x=1'), '/api/admin/courses/:id/detail');

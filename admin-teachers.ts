@@ -250,8 +250,8 @@ export function mountAdminTeachers(api, { q, authenticate, requireRole }) {
     if (req.user.role !== 'teacher' || !req.user.teacherId) return res.status(403).json({ error: '仅教师可访问' });
     const b = req.body || {};
     const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
-    const fields = [];
-    const values = [];
+    const fields: any[] = [];
+    const values: any[] = [];
     const put = (col, v) => { fields.push(`${col}=?`); values.push(v); };
     if (has('name')) {
       const name = str(b.name, 50);

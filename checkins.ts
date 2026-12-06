@@ -82,7 +82,7 @@ function normalizeType(r) {
 async function listLessonsWithCheckin(req, { from, to, teacherId, memberId }) {
   const tid = await scopeTeacher(req, teacherId);
   let sql = `${SELECT_LESSON} WHERE 1=1`;
-  const p = [];
+  const p: any[] = [];
   if (tid) { sql += ' AND l.teacher_id=?'; p.push(tid); }
   if (dateOk(from)) { sql += ' AND l.slot_date>=?'; p.push(from); }
   if (dateOk(to)) { sql += ' AND l.slot_date<=?'; p.push(to); }
@@ -316,7 +316,7 @@ export function mountCheckins(api, { authenticate, requireRole }) {
   api.get(`${base}/stats`, ...teacherOnly, async (req, res) => {
     const month = String(req.query.month || '').slice(0, 7);
     const semesterId = Number(req.query.semesterId || 0);
-    let from, to, semester = null, scope = 'month';
+    let from, to, semester: any = null, scope = 'month';
     if (semesterId) {
       const [ss] = await pool.query(
         'SELECT id,name,start_date,end_date FROM semesters WHERE id=? AND status=1', [semesterId]
@@ -330,6 +330,9 @@ export function mountCheckins(api, { authenticate, requireRole }) {
       if (!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ error: '请提供有效的月份 YYYY-MM 或学期 ID' });
       from = `${month}-01`;
       const [y, m] = month.split('-').map(Number);
+      if (y == null || m == null || Number.isNaN(y) || Number.isNaN(m)) {
+        return res.status(400).json({ error: '请提供有效的月份 YYYY-MM' });
+      }
       const lastDay = new Date(y, m, 0).getDate();
       to = `${month}-${String(lastDay).padStart(2, '0')}`;
     }
@@ -337,8 +340,8 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     const rows = await listLessonsWithCheckin(req, { from, to, teacherId: req.query.teacherId, memberId });
 
     const emptyCount = () => ({ total: 0, checked: 0, normal: 0, makeup: 0, student_cancel: 0, teacher_cancel: 0 });
-    const byDay = {};
-    const byStudent = {};
+    const byDay: any = {};
+    const byStudent: any = {};
     const summary = { ...emptyCount(), unchecked: 0, rate: 0 };
     rows.forEach((r) => {
       summary.total += 1;
@@ -373,9 +376,9 @@ export function mountCheckins(api, { authenticate, requireRole }) {
     });
     summary.unchecked = summary.total - summary.checked;
     summary.rate = summary.total ? Math.round(summary.checked * 100 / summary.total) : 0;
-    const withRate = (s) => ({ ...s, unchecked: s.total - s.checked, rate: s.total ? Math.round(s.checked * 100 / s.total) : 0 });
+    const withRate = (s: any) => ({ ...s, unchecked: s.total - s.checked, rate: s.total ? Math.round(s.checked * 100 / s.total) : 0 });
     const students = Object.values(byStudent)
-      .map((s) => ({
+      .map((s: any) => ({
         ...withRate(s),
         courses: Object.values(s.courses)
           .map(withRate)

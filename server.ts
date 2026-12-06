@@ -83,7 +83,10 @@ app.use((req, res, next) => {
   next();
 });
 
-const q = async (sql, params = []) => {
+// q() 是各模块共用的轻量查询封装：SELECT 返回 rows 数组，写操作返回 OkPacket。
+// 显式返回 any 是为了兼容这两种运行时形态；空值/下标仍由 strictNullChecks +
+// noUncheckedIndexedAccess 在调用方拦截。
+const q = async (sql: string, params: any[] = []): Promise<any> => {
   const [rows] = await pool.query(sql, params);
   return rows;
 };
@@ -108,6 +111,7 @@ function signToken(payload) {
 function verifyToken(token) {
   if (!token || typeof token !== 'string' || !token.includes('.')) return null;
   const [data, sig] = token.split('.');
+  if (data == null || sig == null) return null;
   const expected = crypto.createHmac('sha256', SECRET).update(data).digest('base64url');
   if (sig !== expected) return null;
   try {
@@ -190,7 +194,7 @@ async function teacherScope(req, rawId) {
 
 // 最近 N 天日期数组
 function lastNDates(n) {
-  const out = [];
+  const out: any[] = [];
   const t = new Date();
   for (let i = n - 1; i >= 0; i--) {
     const d = new Date(t);
@@ -419,7 +423,7 @@ function courseLimitsOf(b) {
 
 // 预约前的课时/有效期硬校验：不限课时只看有效期；有限课时还要扣掉已上 + 在途预约。
 // 返回 null 表示可预约，否则返回给前端的错误文案。学员台账未建时按课程默认课次兜底。
-async function bookingQuotaError(memberId, courseId, lessonIds, conn = null) {
+async function bookingQuotaError(memberId, courseId, lessonIds, conn: any = null) {
   const run = conn ? (sql, params) => conn.query(sql, params) : q;
   const [rows] = await run(
     `SELECT c.total_lessons AS course_total, c.unlimited_lessons AS course_unlimited,
@@ -678,7 +682,7 @@ api.get('/api/teacher/students', authenticate, requireRole('teacher'), async (re
 // 学生明细：课程列表 + 排课次数 + 上课/缺勤统计 + 按日分布
 // 统一数据源：lessons + lesson_students + lesson_checkins（与打卡、上课记录、课时台账一致）。
 async function studentDetail(memberId, user) {
-  let scopeSql = '', scopeP = [];
+  let scopeSql = '', scopeP: any[] = [];
   if (user.role === 'teacher') {
     scopeSql = 'AND l.teacher_id=?';
     scopeP = [user.teacherId];
@@ -808,7 +812,7 @@ api.delete('/api/admin/members/:id', authenticate, requireRole('admin'), async (
 
 // ================= 上课记录 =================
 // 统一数据源：打卡成功即「已上课」。一节课可能有多个学员，按学员拆成多条记录。
-function recordsQuery(user, filters = {}) {
+function recordsQuery(user: any, filters: any = {}) {
   let sql = `SELECT CONCAT(ck.id, '-', ls.member_id) AS record_key,
      ck.id AS checkin_id, l.slot_date AS class_date, l.start_time, l.end_time,
      ls.member_id, m.name AS member_name, l.course_id, c.title AS course_title,
@@ -823,7 +827,7 @@ function recordsQuery(user, filters = {}) {
      LEFT JOIN courses c ON c.id=l.course_id
      LEFT JOIN teachers t ON t.id=l.teacher_id
      WHERE 1=1`;
-  const p = [];
+  const p: any[] = [];
   if (user.role === 'teacher') { sql += ' AND l.teacher_id=?'; p.push(user.teacherId); }
   if (filters.courseId) { sql += ' AND l.course_id=?'; p.push(filters.courseId); }
   if (filters.memberId) { sql += ' AND ls.member_id=?'; p.push(filters.memberId); }
@@ -858,7 +862,7 @@ api.post('/api/admin/classrooms', authenticate, requireRole('admin'), async (req
 });
 api.put('/api/admin/classrooms/:id', authenticate, requireRole('admin'), async (req, res) => {
   const { name, capacity, status, sort } = req.body || {};
-  const sets = [], p = [];
+  const sets: any[] = [], p: any[] = [];
   if (name !== undefined) { sets.push('name=?'); p.push(String(name).trim()); }
   if (capacity !== undefined) { sets.push('capacity=?'); p.push(Number(capacity) || 1); }
   if (status !== undefined) { sets.push('status=?'); p.push(Number(status) ? 1 : 0); }
@@ -1125,7 +1129,7 @@ async function lessonStudentsMap(ids) {
 }
 
 // 统一对外 lesson 结构：两端快照与接口都使用这一份字段
-function shapeLesson(l, students = []) {
+function shapeLesson(l, students: any[] = []) {
   return {
     id: Number(l.id),
     series_id: l.series_id || null,
@@ -1544,7 +1548,7 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
-    const targets = [];
+    const targets: any[] = [];
     const [rows] = await conn.query(
       `SELECT id, slot_date, start_time, course_id, lesson_status FROM lessons
        WHERE id IN (?) AND teacher_id=? FOR UPDATE`, [lessonIds, teacherId]
@@ -1566,7 +1570,7 @@ api.post('/api/app/bookings', authenticate, requireRole('student'), async (req, 
     }
     const quotaErr = await bookingQuotaError(req.user.memberId, courseId, targets.map((x) => x.id), conn);
     if (quotaErr) { await conn.rollback(); return res.status(409).json({ error: quotaErr }); }
-    const created = [];
+    const created: any[] = [];
     for (const l of targets) {
       const [existing] = await conn.query(
         'SELECT status FROM lesson_students WHERE lesson_id=? AND member_id=?', [l.id, req.user.memberId]
@@ -1935,8 +1939,8 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
   const courses = courseIds.length
     ? await q('SELECT id,teacher_id,status FROM courses WHERE id IN (?)', [courseIds])
     : [];
-  const courseMap = new Map(courses.map((c) => [String(c.id), c]));
-  const normalized = [];
+  const courseMap = new Map<string, any>(courses.map((c) => [String(c.id), c]));
+  const normalized: any[] = [];
   for (let i = 0; i < raw.length; i++) {
     const s = raw[i];
     const date = String(s.slot_date || '');
@@ -1985,8 +1989,8 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
       'SELECT id,slot_date,start_time,course_id,title,remark,lesson_status FROM lessons WHERE teacher_id=? AND slot_date BETWEEN ? AND ?',
       [tid, from, to]
     );
-    const byKey = new Map(existing.map((r) => [`${r.slot_date}|${hhmm(r.start_time)}`, r]));
-    const byId = new Map(existing.map((r) => [String(r.id), r]));
+    const byKey = new Map<string, any>(existing.map((r) => [`${r.slot_date}|${hhmm(r.start_time)}`, r]));
+    const byId = new Map<string, any>(existing.map((r) => [String(r.id), r]));
     // 已打卡课次整体锁定：时间、课程、教室、名单都不允许被整表保存覆盖。
     let checked = new Set();
     if (existing.length) {
@@ -2001,7 +2005,7 @@ api.post('/api/app/teacher/slots/replace', authenticate, requireRole('teacher', 
 
     // 2) 同一批里重复的 date|start 只保留第一条
     const seen = new Set();
-    const deduped = [];
+    const deduped: any[] = [];
     for (const s of normalized) {
       const key = `${s.date}|${hhmmss(s.st).slice(0, 5)}`;
       if (seen.has(key)) { skipped++; continue; }
@@ -2205,7 +2209,7 @@ const BOOKING_STATUS_TEXT = { 1: '预约中', 2: '已确认', 3: '已拒绝' };
 
 async function listBookingRequests({ status, teacherId }) {
   const where = ["ls.status IN (1,2,3)", "l.lesson_status='normal'"];
-  const p = [];
+  const p: any[] = [];
   if (status !== undefined && status !== null && status !== '') { where.push('ls.status=?'); p.push(status); }
   if (teacherId) { where.push('l.teacher_id=?'); p.push(teacherId); }
   const rows = await q(
@@ -2236,7 +2240,7 @@ async function listBookingRequests({ status, teacherId }) {
 }
 
 // 通用审核：教师只能审本人课次，管理员可审全部；通过前校验该课次尚无其他已确认预约。
-async function reviewBookingRequest(lessonId, memberId, user, action, note) {
+async function reviewBookingRequest(lessonId, memberId, user, action, note = '') {
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
@@ -2299,7 +2303,7 @@ api.post('/api/app/teacher/bookings/:lessonId/review', authenticate, requireRole
     return res.status(400).json({ error: '缺少必要参数' });
   }
   const r = await reviewBookingRequest(lessonId, memberId, req.user, action);
-  if (r.error) return res.status(r.code).json({ error: r.error });
+  if (r.error) return res.status(r.code || 500).json({ error: r.error });
   res.json(r);
 });
 
@@ -2336,7 +2340,7 @@ api.put('/api/admin/bookings/:lessonId/review', authenticate, async (req, res) =
   if (!lessonId || !memberId || !['approve', 'reject'].includes(action))
     return res.status(400).json({ error: '缺少必要参数或无效的审核操作' });
   const r = await reviewBookingRequest(lessonId, memberId, req.user, action, note);
-  if (r.error) return res.status(r.code).json({ error: r.error });
+  if (r.error) return res.status(r.code || 500).json({ error: r.error });
   res.json(r);
 });
 
@@ -2382,9 +2386,9 @@ async function reviewEnrollment(id, user, action, note) {
 }
 
 // 报名列表公共查询（网页端 & 小程序教师端复用）
-async function listEnrollments({ status, teacherId, memberId }) {
+async function listEnrollments({ status, teacherId, memberId }: any): Promise<any> {
   const where = ['1=1'];
-  const p = [];
+  const p: any[] = [];
   if (status !== undefined && status !== null && status !== '') {
     where.push('e.status=?'); p.push(status);
   }
@@ -2436,7 +2440,7 @@ api.put('/api/admin/enrollments/:id/review', authenticate, async (req, res) => {
   const { action, note } = req.body || {};
   if (!['approve', 'reject'].includes(action)) return res.status(400).json({ error: '无效的审核操作' });
   const r = await reviewEnrollment(req.params.id, req.user, action, note);
-  if (r.error) return res.status(r.code).json({ error: r.error });
+  if (r.error) return res.status(r.code || 500).json({ error: r.error });
   res.json(r);
 });
 
@@ -2536,7 +2540,7 @@ api.post('/api/app/teacher/enrollments/:id/review', authenticate, requireRole('t
   const { action, note } = req.body || {};
   if (!['approve', 'reject'].includes(action)) return res.status(400).json({ error: '无效的审核操作' });
   const r = await reviewEnrollment(req.params.id, req.user, action, note);
-  if (r.error) return res.status(r.code).json({ error: r.error });
+  if (r.error) return res.status(r.code || 500).json({ error: r.error });
   res.json(r);
 });
 

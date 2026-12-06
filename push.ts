@@ -97,7 +97,7 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
     // 自定义推送：每个模板占位都必须由用户输入，服务端不做默认值，也不静默截断。
     const defs = templateFields(templateKey);
     if (!defs.length) return res.status(400).json({ error: '模板字段未配置，请先在 WX_TMPL_FIELDS 中配置' });
-    const values = {};
+    const values: any = {};
     for (const f of defs) {
       const v = String(inputFields[f.name] ?? '').trim();
       if (!v) return res.status(400).json({ error: `请填写${f.label}` });

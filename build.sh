@@ -15,11 +15,12 @@ cp "$ROOT/package.json" "$ROOT/package-lock.json" "$DIST/"
 #   由运维在服务器上单独执行它（建表 DDL 已内联在脚本里，无需任何 .sql 文件）。
 # 运行时代码无增量迁移脚本（开发阶段统一由前置脚本从零重建）。
 # backup.sh 随产物下发到部署目录，便于服务器直接配 cron 做单库备份。
-for f in server.js db.js auth.js lessons.js admin-teachers.js checkins.js semesters.js error-logs.js notifications.js ops.js push.js backup.sh; do
-  [ -f "$ROOT/$f" ] && cp "$ROOT/$f" "$DIST/"
-done
+cp "$ROOT/backup.sh" "$DIST/"
 
-# 3. 安装生产依赖（不含 devDependencies）
+# 3. TypeScript 编译：源码里的 import 保持 .js 后缀，编译产物与原 JS 部署结构一致
+"$ROOT/node_modules/.bin/tsc" -p "$ROOT/tsconfig.json" --outDir "$DIST"
+
+# 4. 安装生产依赖（不含 devDependencies）
 cd "$DIST"
 npm ci --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null 2>&1 || npm install --omit=dev --ignore-scripts --no-audit --no-fund >/dev/null
 # 防「npm ci 产出空壳目录」：所有子包都是 0 个文件时构建也会返回 0
@@ -27,8 +28,8 @@ for p in express mysql2 cors; do
   test -f "node_modules/$p/package.json" || { echo "✗ node_modules/$p 缺失或为空目录" >&2; exit 1; }
 done
 
-# 4. 混淆 JS（dist 顶层的业务代码，node_modules 不动）
+# 5. 混淆 JS（dist 顶层的业务代码，node_modules 不动）
 cd "$ROOT"
-node obfuscate.js
+"$ROOT/node_modules/.bin/tsx" "$ROOT/obfuscate.ts"
 
 echo "✅ Build complete: $DIST ($(du -sh "$DIST" | cut -f1))"

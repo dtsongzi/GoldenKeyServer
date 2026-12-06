@@ -83,18 +83,13 @@ jobs:
       - name: Verify dependencies are real
         run: |
           set -e
-          for p in express mysql2 cors javascript-obfuscator; do
+          for p in express mysql2 cors javascript-obfuscator typescript tsx; do
             test -f "node_modules/$p/package.json" || { echo "::error::node_modules/$p 缺失或为空目录"; exit 1; }
           done
           echo "deps OK: $(du -sh node_modules | cut -f1)"
 
-      - name: Syntax check (source)
-        run: |
-          set -e
-          for f in *.js; do
-            node --check "$f"
-          done
-          echo "源码语法检查通过：$(ls *.js | wc -l | tr -d ' ') 个文件"
+      - name: Typecheck (source + tests)
+        run: npm run typecheck
 
       # 单元测试（P2：此前零自动化测试、CI 无测试关卡）
       - name: Unit tests

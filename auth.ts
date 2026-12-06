@@ -24,8 +24,10 @@ export function verifyPassword(plain, stored) {
   const parts = s.slice(PREFIX.length).split('$');
   if (parts.length !== 2) return false;
   try {
-    const salt = Buffer.from(parts[0], 'hex');
-    const expected = Buffer.from(parts[1], 'hex');
+    const saltHex = parts[0], expectedHex = parts[1];
+    if (saltHex == null || expectedHex == null) return false;
+    const salt = Buffer.from(saltHex, 'hex');
+    const expected = Buffer.from(expectedHex, 'hex');
     const actual = crypto.scryptSync(String(plain ?? ''), salt, expected.length || KEYLEN);
     return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
   } catch {

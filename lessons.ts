@@ -65,7 +65,7 @@ const SELECT_LESSON = `
 
 async function listLessons(req, { from, to, teacherId, classroomId, studentId, status, semesterId }) {
   let sql = `${SELECT_LESSON} WHERE 1=1`;
-  const p = [];
+  const p: any[] = [];
   if (dateOk(from)) { sql += ' AND l.slot_date >= ?'; p.push(from); }
   if (dateOk(to)) { sql += ' AND l.slot_date <= ?'; p.push(to); }
   if (semesterId) { sql += ' AND l.semester_id = ?'; p.push(Number(semesterId)); }
@@ -107,7 +107,7 @@ function describeConflict(c, b) {
 
 // candidates 与「库内已有 + 彼此之间」比对，返回带明细的冲突列表
 function detectConflicts(candidates, existing, excludeIds = new Set()) {
-  const out = [];
+  const out: any[] = [];
   const poolRows = existing.filter((r) => !excludeIds.has(Number(r.id)));
   candidates.forEach((c, idx) => {
     poolRows.forEach((b) => {
@@ -135,7 +135,7 @@ async function existingInRange(from, to) {
 }
 
 // ---------- 写入 ----------
-async function insertLesson(conn, body, extra = {}) {
+async function insertLesson(conn, body, extra: any = {}) {
   const [r] = await conn.query(
     `INSERT INTO lessons
       (series_id, source, semester_id, course_id, title, teacher_id, classroom_id, slot_date,
@@ -362,7 +362,7 @@ export function mountLessons(app, { q, authenticate }) {
     if (items.length > 500) return res.status(400).json({ error: '单次批量排课最多 500 节' });
 
     // 教师强制本人；管理员按条目里的 teacher_id（未指定取首个）
-    const prepared = [];
+    const prepared: any[] = [];
     for (const it of items) {
       const body = { ...it };
       if (req.user.role !== 'admin') body.teacher_id = req.user.teacherId;
@@ -391,7 +391,7 @@ export function mountLessons(app, { q, authenticate }) {
 
     // 教师创建课程不再做教室/时段冲突拦截；批量排课只校验归属、学期与已打卡锁定。
     const conn = await pool.getConnection();
-    const ids = [];
+    const ids: any[] = [];
     try {
       await conn.beginTransaction();
       let skippedCheckedIn = 0;
@@ -467,7 +467,7 @@ export function mountLessons(app, { q, authenticate }) {
     const b = req.body || {};
     // 教师端不允许把课程改派给别的教师
     if (req.user.role === 'teacher') delete b.teacher_id;
-    const merged = {
+    const merged: any = {
       slot_date: b.slot_date || row.slot_date,
       start_time: b.start_time || row.start_time,
       end_time: b.end_time || row.end_time,
@@ -482,7 +482,7 @@ export function mountLessons(app, { q, authenticate }) {
     if (semErr) return res.status(400).json({ error: semErr });
     if (b.lesson_status && !STATUS[b.lesson_status]) return res.status(400).json({ error: '无效的课程状态' });
 
-    const sets = [], p = [];
+    const sets: any[] = [], p: any[] = [];
     const map = {
       course_id: 'course_id', title: 'title', teacher_id: 'teacher_id', classroom_id: 'classroom_id',
       slot_date: 'slot_date', start_time: 'start_time', end_time: 'end_time',

@@ -104,7 +104,7 @@ async function getAccessToken() {
   return tokenCache.token;
 }
 
-function httpGet(url) {
+function httpGet(url): Promise<any> {
   return new Promise((resolve) => {
     https.get(url, (res) => {
       let buf = '';
@@ -114,7 +114,7 @@ function httpGet(url) {
   });
 }
 
-function httpPost(url, payload) {
+function httpPost(url, payload): Promise<any> {
   return new Promise((resolve) => {
     const data = JSON.stringify(payload);
     const req = https.request(url, {
@@ -200,7 +200,7 @@ export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
   const keys = [...new Set(ids.flatMap((id) => byTemplate.get(id) || []).filter((k) => TEMPLATE_KEYS.includes(k)))];
   if (!keys.length) return { granted: 0 };
   const targets = lessons.length ? lessons : [0];
-  const rows = [];
+  const rows: any[] = [];
   // 每行必须与下面的列清单一一对应：member_id, lesson_id, template_key, quota。
   for (const lessonId of targets) for (const key of keys) rows.push([memberId, lessonId, key, 1]);
   await pool.query(
@@ -315,6 +315,7 @@ function localStartMillis(row) {
   const d = String(row.slot_date || '').split('-').map(Number);
   const t = String(row.start_time || '').split(':').map(Number);
   if (d.length !== 3 || t.length < 2 || d.some(Number.isNaN) || t.slice(0, 2).some(Number.isNaN)) return null;
+  if (d[0] == null || d[1] == null || d[2] == null || t[0] == null || t[1] == null) return null;
   return new Date(d[0], d[1] - 1, d[2], t[0], t[1], t[2] || 0).getTime();
 }
 

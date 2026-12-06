@@ -52,7 +52,7 @@ function deduped(key) {
 }
 
 /** 写一条日志。任何失败都吞掉——日志系统绝不能影响业务请求。 */
-export async function recordError(input = {}) {
+export async function recordError(input: any = {}) {
   try {
     const source = SOURCES.includes(input.source) ? input.source : 'server';
     const level = LEVELS.includes(input.level) ? input.level : 'error';
@@ -92,7 +92,7 @@ function tooFrequent(ip) {
 }
 
 function clientIp(req) {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  const fwd = (String(req.headers['x-forwarded-for'] || '').split(',')[0] || '').trim();
   return fwd || String(req.ip || req.socket?.remoteAddress || '').slice(0, 64);
 }
 
@@ -122,8 +122,8 @@ export function mountErrorLogs(api, { authenticate, requireRole }) {
   api.get('/api/admin/logs', authenticate, requireRole('admin'), async (req, res) => {
     const page = Math.max(1, Number(req.query.page) || 1);
     const pageSize = Math.min(200, Math.max(1, Number(req.query.pageSize) || 20));
-    const where = [];
-    const params = [];
+    const where: any[] = [];
+    const params: any[] = [];
     if (SOURCES.includes(req.query.source)) { where.push('source = ?'); params.push(req.query.source); }
     if (LEVELS.includes(req.query.level)) { where.push('level = ?'); params.push(req.query.level); }
     if (req.query.from) { where.push('created_at >= ?'); params.push(String(req.query.from).slice(0, 10)); }

@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    // 遗留 JS 迁移期：大量 Express 回调/工具函数没有现成类型标注，先放开隐式 any，
+    // 但保留 strictNullChecks 与 noUncheckedIndexedAccess 来拦截空值/下标崩溃。
+    "noImplicitAny": false,
+    "useUnknownInCatchVariables": false,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "forceConsistentCasingInFileNames": true,
+    "skipLibCheck": true,
+    "outDir": "dist",
+    "rootDir": ".",
+    "declaration": false,
+    "sourceMap": false,
+    "noEmitOnError": true,
+    "types": ["node"]
+  },
+  "include": ["*.ts", "types/**/*.d.ts"],
+  "exclude": ["node_modules", "dist", "tests", "obfuscate.ts"]
+}

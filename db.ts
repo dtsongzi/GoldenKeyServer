@@ -14,9 +14,27 @@ if (fs.existsSync(envFile)) {
     const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
     if (!m) continue;
     const key = m[1];
-    const val = m[2].trim().replace(/^(['"])([\s\S]*)\1$/, '$2');
+    const rawVal = m[2];
+    if (key == null || rawVal == null) continue;
+    const val = rawVal.trim().replace(/^(['"])([\s\S]*)\1$/, '$2');
     if (process.env[key] === undefined) process.env[key] = val;
   }
+}
+
+// 项目里统一用 query() 的 rows 数组语义；mysql2 官方 QueryResult 是多种结果的联合类型，
+// 直接用会在每个调用点产生无意义的联合类型报错。这里收窄成稳定的项目内接口。
+// 行数据保持 any：项目里大量动态列与写操作 OkPacket 混用，逐列建模成本远高于收益；
+// 真正的高危点（行不存在/下标越界）由调用方的显式 guard 与上线日志负责。
+type Row = any;
+export interface SQLConnection {
+  query(sql: string, params?: any[]): Promise<any>;
+  beginTransaction(): Promise<void>;
+  commit(): Promise<void>;
+  rollback(): Promise<void>;
+  release(): void;
+}
+export interface SQLPool extends SQLConnection {
+  getConnection(): Promise<SQLConnection>;
 }
 
 const pool = mysql.createPool({
@@ -29,7 +47,7 @@ const pool = mysql.createPool({
   connectionLimit: 10,
   charset: 'utf8mb4',
   dateStrings: true,
-});
+}) as unknown as SQLPool;
 
 // 非破坏性升级：只补缺失的列和表，不 DROP、不改已有数据。
 // 用于已有环境未重跑 server-setup.sh 时，新代码也能正常工作。
