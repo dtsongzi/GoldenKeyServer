@@ -1761,6 +1761,15 @@ api.get('/api/app/subscribe/templates', authenticate, requireRole('student'), (r
     return true;
   }));
 });
+// 学员订阅状态：是否还有可用的订阅额度（任一模板 quota>0）。
+// 报名/预约页进入时预取缓存，点击时在手势内同步判断是否要引导订阅。
+api.get('/api/app/subscribe/status', authenticate, requireRole('student'), async (req, res) => {
+  const [rows] = await pool.query(
+    'SELECT 1 FROM subscribe_quota WHERE member_id=? AND quota>0 LIMIT 1',
+    [req.user.memberId]
+  );
+  res.json({ subscribed: rows.length > 0 });
+});
 api.post('/api/app/subscribe/grant', authenticate, requireRole('student'), async (req, res) => {
   const lessonIds = Array.isArray(req.body?.lessonIds) ? req.body.lessonIds : [];
   const templateIds = Array.isArray(req.body?.templateIds) ? req.body.templateIds : [];
