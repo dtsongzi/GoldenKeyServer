@@ -8,7 +8,7 @@ import {
 const LABELS = {
   checkin: '学员考勤通知',
   remind6h: '上课提醒（课前6小时）',
-  remind2h: '上课提醒（课前2小时）',
+  remind2h: '上课提醒（前一天22:00）',
 };
 
 const page = 'pages/messages/messages';

@@ -521,7 +521,7 @@ CREATE TABLE IF NOT EXISTS subscribe_quota (
   UNIQUE KEY uk_quota (member_id, lesson_id, template_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='小程序订阅消息授权额度';
 
--- 通知去重：课前 6h/2h 提醒每课次每学员每类只发一次
+-- 通知去重：课前 6 小时 / 前一天 22:00 提醒每课次每学员每类只发一次
 CREATE TABLE IF NOT EXISTS notification_log (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   member_id INT NOT NULL,

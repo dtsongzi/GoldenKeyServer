@@ -215,7 +215,7 @@ export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
   const ids = [...new Set((Array.isArray(acceptedTemplateIds) ? acceptedTemplateIds : []).map(String).filter(Boolean))];
   const lessons = [...new Set((Array.isArray(lessonIds) ? lessonIds : []).map(Number).filter(Boolean))];
   if (!memberId || !ids.length) return { granted: 0 };
-  // 一个模板 ID 可对应多个 key（6h/2h 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
+  // 一个模板 ID 可对应多个 key（课前 6 小时 / 前一天 22:00 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
   // 用齐全映射（配置缺失时补兜底 ID），保证学生授权兜底模板时也能正确记账。
   const byTemplate = new Map();
   const effectiveIds = templateIds();
@@ -271,17 +271,28 @@ export async function writeMessage(conn, memberId, type, title, content, related
 
 // 教师打卡成功后调用（事务提交后）：给每位已确认学员写站内消息，并尝试发订阅消息。
 // usedText / remainingText 为「X 节」或「不限」，由调用方按学员台账扣课后的最新值算好。
-// 模板2（学习结束提醒）：课程名称=thing5 / 学习时长=thing2（课程时长）/ 温馨提示=thing4（已上 / 剩余课次）。
+// 模板2（学习结束提醒）：课程名称=thing5 / 学习时长=thing2（课程时长）/ 温馨提示=thing4（师生 + 课时）。
+// 微信 thing 字段上限 20 个字符（按 Unicode 码点计，中文一个算一个）；提示里同时塞教师名、学员名和课时，
+// 必须精简：师生名各截到 5 字并去重，课时用「已X/剩Y」紧凑写法，整体再截到 20 字，保证不超限。
+// 完整课时与师生信息仍写在站内消息里，微信卡片只放得下多少放多少。
+function checkinDetail(teacher, student, usedText, remainingText) {
+  const clip = (s, max) => Array.from(String(s || '').trim()).slice(0, max).join('');
+  const who = [clip(teacher, 5), clip(student, 5)].filter(Boolean).join('/');
+  const hours = `已${usedText || '—'}/剩${remainingText || '—'}`;
+  const text = who ? `${who} ${hours}` : hours;
+  return Array.from(text).slice(0, 20).join('');
+}
+
 export async function notifyCheckin(memberIds, lessonId, ctx) {
   const ids = [...new Set((memberIds || []).map(Number).filter(Boolean))];
   const course = ctx.course || '课程';
   const time = ctx.time || '';
   const hoursText = `已上 ${ctx.usedText || '—'} 节 / 剩余 ${ctx.remainingText || '—'}`;
   const duration = durationText(ctx.durationMin);
-  // 微信 thing 字段 20 字上限：温馨提示只放精简课时，完整内容走站内消息。
-  const detail = hoursText.slice(0, 20);
+  // 温馨提示：教师 / 学员 + 精简课时，硬限 20 字；完整内容走站内消息。
+  const detail = checkinDetail(ctx.teacher, ctx.student, ctx.usedText, ctx.remainingText);
   for (const memberId of ids) {
-    const content = `到课（消耗 1 节）\n${hoursText}\n课程：${course}\n上课时间：${time}${duration ? '\n课程时长：' + duration : ''}${ctx.teacher ? '\n上课老师：' + ctx.teacher : ''}`;
+    const content = `到课（消耗 1 节）\n${hoursText}\n课程：${course}\n上课时间：${time}${duration ? '\n课程时长：' + duration : ''}${ctx.teacher ? '\n上课老师：' + ctx.teacher : ''}${ctx.student ? '\n学员：' + ctx.student : ''}`;
     await writeMessage(null, memberId, 'lesson_checkin', '学员考勤通知', content, lessonId);
     await sendSubscribe(memberId, lessonId, 'checkin', {
       course, duration, detail, page: 'pages/records/records',
@@ -331,11 +342,24 @@ const pad = (n) => String(n).padStart(2, '0');
 const datePart = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const timePart = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
+// 上课提醒的两类触发时刻：
+// - remind6h：课前 6 小时（相对课次开课时刻）
+// - remind2h：上课前一天 22:00（绝对时刻，沿用历史 key/模板 ID 不做数据迁移）
+// sendAt 均返回毫秒时间戳；前一天 22:00 按本地时区构造，解析失败返回 null 跳过。
 const REMINDERS = [
-  { key: 'remind6h', hours: 6 },
-  { key: 'remind2h', hours: 2 },
+  { key: 'remind6h', sendAt: (row, startMs) => startMs - 6 * 60 * 60 * 1000 },
+  { key: 'remind2h', sendAt: (row) => {
+    const parts = String(row.slot_date || '').split('-').map(Number);
+    const [y, mo, day] = parts;
+    if (parts.length !== 3 || y == null || mo == null || day == null || [y, mo, day].some(Number.isNaN)) return null;
+    // day 传 day-1 会自动回退到前一天；月份用 mo-1（JS 月份从 0 起）。
+    return new Date(y, mo - 1, day - 1, 22, 0, 0).getTime();
+  } },
 ];
 const SCAN_INTERVAL_MS = 60 * 60 * 1000;
+// 前一天 22:00 距开课最远约 26 小时（次日 23:59 开课），扫描窗口须覆盖到该发送时刻，
+// 否则提前一天晚上 22:00 的提醒永远轮不到登记。取 28 小时留余量。
+const SCAN_WINDOW_HOURS = 28;
 const pending = new Map();
 
 // 课次 start_time 是本地时间字符串，必须按本地时区构造，避免服务器 UTC 时差 8 小时。
@@ -361,7 +385,7 @@ async function sendReminder(row, key) {
   const duration = durationText(row.duration_min);
   const content = `您预约的「${course}」将于 ${timeText} 上课。${teacher ? teacher + ' 老师 · ' : ''}${place}${duration ? ' · ' + duration : ''}，请准时到课。`;
   await writeMessage(null, row.member_id, 'booking_reminder', '上课提醒', content, row.lesson_id);
-  // 6h / 2h 只是发送触发时机，不出现在模板内容中；备注说明放课程时长。
+  // 课前 6h / 前一天 22:00 只是发送触发时机，不出现在模板内容中；备注说明放课程时长。
   await sendSubscribe(row.member_id, row.lesson_id, key, {
     course, time: timeText, place, teacher, duration, detail: duration, page: 'pages/bookings/bookings',
   });
@@ -378,14 +402,14 @@ function scheduleReminder(row, key, delayMs) {
   pending.set(id, timer);
 }
 
-// 每小时扫描一次，但查询只做「登记」：找出未来 7 小时内开课的课次，
-// 把其中发送时刻落在下一小时内的提醒交给短定时器，在课前精确的 6:00 / 2:00 发出。
+// 每小时扫描一次，但查询只做「登记」：找出未来 28 小时内开课的课次，
+// 把其中发送时刻落在下一小时内的提醒交给短定时器，在「课前 6 小时」或「前一天 22:00」精确发出。
 // 发送时刻已过（例如扫描时只剩半小时）则直接跳过，不补发、不骚扰。
 // slot_date + start_time 范围条件可命中 lessons.idx_date，不做全表扫描。
 async function scanReminders() {
   const now = Date.now();
   const from = new Date(now);
-  const to = new Date(now + 7 * 60 * 60 * 1000);
+  const to = new Date(now + SCAN_WINDOW_HOURS * 60 * 60 * 1000);
   const fromDate = datePart(from), fromTime = timePart(from);
   const toDate = datePart(to), toTime = timePart(to);
   const [rows] = await pool.query(
@@ -406,9 +430,9 @@ async function scanReminders() {
   for (const r of rows) {
     const startMs = localStartMillis(r);
     if (!startMs || startMs <= now) continue;
-    for (const { key, hours } of REMINDERS) {
-      const sendAt = startMs - hours * 60 * 60 * 1000;
-      if (sendAt < now || sendAt >= now + SCAN_INTERVAL_MS) continue;
+    for (const { key, sendAt: calcSendAt } of REMINDERS) {
+      const sendAt = calcSendAt(r, startMs);
+      if (sendAt == null || sendAt < now || sendAt >= now + SCAN_INTERVAL_MS) continue;
       scheduleReminder(r, key, Math.max(0, sendAt - now));
     }
   }

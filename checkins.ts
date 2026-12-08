@@ -132,8 +132,9 @@ async function notifyLessonCheckin(lessonId, memberIds) {
     const timeText = `${l.slot_date} ${String(l.start_time || '').slice(0, 5)}`;
     for (const memberId of ids) {
       const [h] = await pool.query(
-        `SELECT total_lessons,used_lessons,unlimited_lessons FROM student_course_hours
-         WHERE member_id=? AND course_id=?`, [memberId, l.course_id]
+        `SELECT sh.total_lessons,sh.used_lessons,sh.unlimited_lessons,m.name AS student_name
+         FROM student_course_hours sh JOIN members m ON m.id=sh.member_id
+         WHERE sh.member_id=? AND sh.course_id=?`, [memberId, l.course_id]
       );
       const row = h[0] || {};
       const usedText = String(Math.max(Number(row.used_lessons || 0), 0));
@@ -142,7 +143,7 @@ async function notifyLessonCheckin(lessonId, memberIds) {
         : String(Math.max(Number(row.total_lessons || 0) - Number(row.used_lessons || 0), 0));
       await notifyCheckin([memberId], lessonId, {
         course: l.title || '课程', time: timeText, teacher: l.teacher_name || '',
-        durationMin: l.duration_min, usedText, remainingText,
+        student: row.student_name || '', durationMin: l.duration_min, usedText, remainingText,
       });
     }
   } catch { /* 通知失败不影响打卡结果 */ }
