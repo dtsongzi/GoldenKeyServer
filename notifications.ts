@@ -12,9 +12,14 @@ const FALLBACK_TEMPLATE_ID = {
   remind_time_one: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
   remind_time_two: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
 };
-// 环境变量名沿用历史 WX_TMPL_REMIND_6H/2H 不改，避免生产 Secrets 失效；仅代码内部 key 重命名。
+// 环境变量名已与内部 key 对齐为 WX_TMPL_REMIND_TIME_ONE/TWO；
+// 同时保留历史 WX_TMPL_REMIND_6H/2H 兜底，避免旧环境尚未同步 Secrets 时失效。
 const ENV_TEMPLATE_ID = {
   checkin: 'WX_TMPL_CHECKIN',
+  remind_time_one: 'WX_TMPL_REMIND_TIME_ONE',
+  remind_time_two: 'WX_TMPL_REMIND_TIME_TWO',
+};
+const LEGACY_ENV_TEMPLATE_ID = {
   remind_time_one: 'WX_TMPL_REMIND_6H',
   remind_time_two: 'WX_TMPL_REMIND_2H',
 };
@@ -50,7 +55,10 @@ export async function saveTemplateConfig(config, adminId = null) {
 function templateIds() {
   const result = {};
   for (const key of TEMPLATE_KEYS) {
-    result[key] = dbTemplateConfig[key]?.templateId || process.env[ENV_TEMPLATE_ID[key]] || '';
+    result[key] = dbTemplateConfig[key]?.templateId
+      || process.env[ENV_TEMPLATE_ID[key]]
+      || process.env[LEGACY_ENV_TEMPLATE_ID[key]]
+      || '';
   }
   return result;
 }
@@ -347,7 +355,8 @@ const datePart = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.get
 // - remind_time_two：上课前一天 22:00 → 处理「明天」的课
 // 每天由链式定时器在这两个时刻各触发一次，到点按 slot_date 精确查课次，
 // 发送仍由 notification_log 唯一键 (member_id, lesson_id, kind) 保证每节课每种提醒只发一次。
-// 历史 key remind6h/remind2h 已重命名并迁移数据库记录，环境变量名 WX_TMPL_REMIND_6H/2H 保留。
+// 历史 key remind6h/remind2h 已重命名并迁移数据库记录；
+// 环境变量名同步为 WX_TMPL_REMIND_TIME_ONE/TWO，旧名仅作兜底兼容。
 type RemindBatch = { key: string; hour: number; dayOffset: number };
 type Trigger = { batch: RemindBatch; at: Date };
 const MORNING_BATCH: RemindBatch = { key: 'remind_time_one', hour: 7, dayOffset: 0 };    // 当天 07:00 提醒当天的课
