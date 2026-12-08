@@ -3,19 +3,20 @@
 import https from 'node:https';
 import pool from './db.js';
 
-const TEMPLATE_KEYS = ['checkin', 'remind6h', 'remind2h'];
+const TEMPLATE_KEYS = ['checkin', 'remind_time_one', 'remind_time_two'];
 export const REQUIRED_TEMPLATE_KEYS = TEMPLATE_KEYS;
 // 内置兜底模板 ID：配置缺失时补齐，保证订阅授权弹窗一次请求齐全。
 // 与 sync-github-secrets-goldenkey.sh、小程序 utils/config.ts 保持一致。
 const FALLBACK_TEMPLATE_ID = {
   checkin: 'G1zqbS90A2EXxOjEuxV89j_N5QjijASCsDypAodFXrw',
-  remind6h: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
-  remind2h: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
+  remind_time_one: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
+  remind_time_two: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
 };
+// 环境变量名沿用历史 WX_TMPL_REMIND_6H/2H 不改，避免生产 Secrets 失效；仅代码内部 key 重命名。
 const ENV_TEMPLATE_ID = {
   checkin: 'WX_TMPL_CHECKIN',
-  remind6h: 'WX_TMPL_REMIND_6H',
-  remind2h: 'WX_TMPL_REMIND_2H',
+  remind_time_one: 'WX_TMPL_REMIND_6H',
+  remind_time_two: 'WX_TMPL_REMIND_2H',
 };
 let dbTemplateConfig = {};
 
@@ -67,7 +68,7 @@ function fieldMapping() {
 
 // 模板字段映射由 WX_TMPL_FIELDS 按 key 配置，例如：
 // {"checkin":{"course":"thing5","duration":"thing2","detail":"thing4"},
-//  "remind6h":{"course":"thing21","time":"time19","place":"thing20","teacher":"thing22","detail":"thing4"}}
+//  "remind_time_one":{"course":"thing21","time":"time19","place":"thing20","teacher":"thing22","detail":"thing4"}}
 // 语义字段：course 课程名 / time 上课时间 / place 地点 / teacher 教师 / duration 课程时长 / detail 备注或温馨提示。
 // thing* 限 20 字，time* / date* 保留原值（需符合微信时间格式）。
 function messageData(key, ctx) {
@@ -145,7 +146,7 @@ export function configuredTemplates() {
 }
 
 // 订阅授权必须用「齐全」的模板列表：配置缺失时用内置兜底补齐，再按 templateId 去重。
-// 考勤通知（checkin）与课前提醒（remind6h/remind2h 共用 ID）两类都要一次授权，
+// 考勤通知（checkin）与上课提醒（remind_time_one/remind_time_two 共用 ID）两类都要一次授权，
 // 否则只授权其中一类时，另一类消息会因无额度永远发不出去。
 export function subscribeTemplateList() {
   const ids = templateIds();
@@ -173,8 +174,8 @@ const FIELD_META = {
 };
 const TEMPLATE_FIELD_ORDER = {
   checkin: ['course', 'duration', 'detail'],
-  remind6h: ['course', 'time', 'place', 'teacher', 'detail'],
-  remind2h: ['course', 'time', 'place', 'teacher', 'detail'],
+  remind_time_one: ['course', 'time', 'place', 'teacher', 'detail'],
+  remind_time_two: ['course', 'time', 'place', 'teacher', 'detail'],
 };
 const FIELD_LABEL_OVERRIDE = { checkin: { detail: '温馨提示' } };
 
@@ -215,7 +216,7 @@ export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
   const ids = [...new Set((Array.isArray(acceptedTemplateIds) ? acceptedTemplateIds : []).map(String).filter(Boolean))];
   const lessons = [...new Set((Array.isArray(lessonIds) ? lessonIds : []).map(Number).filter(Boolean))];
   if (!memberId || !ids.length) return { granted: 0 };
-  // 一个模板 ID 可对应多个 key（课前 6 小时 / 前一天 22:00 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
+  // 一个模板 ID 可对应多个 key（当天 07:00 / 前一天 22:00 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
   // 用齐全映射（配置缺失时补兜底 ID），保证学生授权兜底模板时也能正确记账。
   const byTemplate = new Map();
   const effectiveIds = templateIds();
@@ -340,27 +341,20 @@ export async function sendSubscribe(memberId, lessonId, key, ctx) {
 
 const pad = (n) => String(n).padStart(2, '0');
 const datePart = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const timePart = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 
-// 上课提醒的两类触发时刻：
-// - remind6h：课前 6 小时（相对课次开课时刻）
-// - remind2h：上课前一天 22:00（绝对时刻，沿用历史 key/模板 ID 不做数据迁移）
-// sendAt 均返回毫秒时间戳；前一天 22:00 按本地时区构造，解析失败返回 null 跳过。
-const REMINDERS = [
-  { key: 'remind6h', sendAt: (row, startMs) => startMs - 6 * 60 * 60 * 1000 },
-  { key: 'remind2h', sendAt: (row) => {
-    const parts = String(row.slot_date || '').split('-').map(Number);
-    const [y, mo, day] = parts;
-    if (parts.length !== 3 || y == null || mo == null || day == null || [y, mo, day].some(Number.isNaN)) return null;
-    // day 传 day-1 会自动回退到前一天；月份用 mo-1（JS 月份从 0 起）。
-    return new Date(y, mo - 1, day - 1, 22, 0, 0).getTime();
-  } },
-];
-const SCAN_INTERVAL_MS = 60 * 60 * 1000;
-// 前一天 22:00 距开课最远约 26 小时（次日 23:59 开课），扫描窗口须覆盖到该发送时刻，
-// 否则提前一天晚上 22:00 的提醒永远轮不到登记。取 28 小时留余量。
-const SCAN_WINDOW_HOURS = 28;
-const pending = new Map();
+// 上课提醒改为两个「日历固定时刻」，不再做每小时轮询：
+// - remind_time_one：上课当天 07:00 → 处理「今天」的课
+// - remind_time_two：上课前一天 22:00 → 处理「明天」的课
+// 每天由链式定时器在这两个时刻各触发一次，到点按 slot_date 精确查课次，
+// 发送仍由 notification_log 唯一键 (member_id, lesson_id, kind) 保证每节课每种提醒只发一次。
+// 历史 key remind6h/remind2h 已重命名并迁移数据库记录，环境变量名 WX_TMPL_REMIND_6H/2H 保留。
+type RemindBatch = { key: string; hour: number; dayOffset: number };
+type Trigger = { batch: RemindBatch; at: Date };
+const MORNING_BATCH: RemindBatch = { key: 'remind_time_one', hour: 7, dayOffset: 0 };    // 当天 07:00 提醒当天的课
+const EVENING_BATCH: RemindBatch = { key: 'remind_time_two', hour: 22, dayOffset: 1 };   // 前一天 22:00 提醒明天的课
+const REMIND_BATCHES: RemindBatch[] = [MORNING_BATCH, EVENING_BATCH];
+// 启动时若刚错过触发点（重启/部署窗口），在这个时间内补发一次；notification_log 去重，不会重复骚扰。
+const CATCHUP_MS = 15 * 60 * 1000;
 
 // 课次 start_time 是本地时间字符串，必须按本地时区构造，避免服务器 UTC 时差 8 小时。
 function localStartMillis(row) {
@@ -371,7 +365,7 @@ function localStartMillis(row) {
   return new Date(d[0], d[1] - 1, d[2], t[0], t[1], t[2] || 0).getTime();
 }
 
-// 真正发送：notification_log 的唯一键 (member_id, lesson_id, kind) 保证每节课每种提醒只发一次。
+// 真正发送：写站内消息 + 尝试微信订阅消息。
 async function sendReminder(row, key) {
   const [ins] = await pool.query(
     'INSERT IGNORE INTO notification_log (member_id,lesson_id,kind) VALUES (?,?,?)',
@@ -385,33 +379,18 @@ async function sendReminder(row, key) {
   const duration = durationText(row.duration_min);
   const content = `您预约的「${course}」将于 ${timeText} 上课。${teacher ? teacher + ' 老师 · ' : ''}${place}${duration ? ' · ' + duration : ''}，请准时到课。`;
   await writeMessage(null, row.member_id, 'booking_reminder', '上课提醒', content, row.lesson_id);
-  // 课前 6h / 前一天 22:00 只是发送触发时机，不出现在模板内容中；备注说明放课程时长。
+  // 当天 07:00 / 前一天 22:00 只是发送触发时机，不出现在模板内容中；备注说明放课程时长。
   await sendSubscribe(row.member_id, row.lesson_id, key, {
     course, time: timeText, place, teacher, duration, detail: duration, page: 'pages/bookings/bookings',
   });
 }
 
-function scheduleReminder(row, key, delayMs) {
-  const id = `${row.lesson_id}:${row.member_id}:${key}`;
-  if (pending.has(id)) return;
-  const timer = setTimeout(async () => {
-    pending.delete(id);
-    try { await sendReminder(row, key); } catch { /* 单次失败不影响其它提醒 */ }
-  }, delayMs);
-  timer.unref();
-  pending.set(id, timer);
-}
-
-// 每小时扫描一次，但查询只做「登记」：找出未来 28 小时内开课的课次，
-// 把其中发送时刻落在下一小时内的提醒交给短定时器，在「课前 6 小时」或「前一天 22:00」精确发出。
-// 发送时刻已过（例如扫描时只剩半小时）则直接跳过，不补发、不骚扰。
-// slot_date + start_time 范围条件可命中 lessons.idx_date，不做全表扫描。
-async function scanReminders() {
-  const now = Date.now();
-  const from = new Date(now);
-  const to = new Date(now + SCAN_WINDOW_HOURS * 60 * 60 * 1000);
-  const fromDate = datePart(from), fromTime = timePart(from);
-  const toDate = datePart(to), toTime = timePart(to);
+// 到点执行一个批次：按触发日 + dayOffset 得到目标上课日期，只查该日的课次。
+// slot_date 条件命中 lessons.idx_date，不做全表扫描；已开课（含 07:00 当批次的早课）跳过不补发。
+async function fireBatch(batch, triggerDate) {
+  const target = new Date(triggerDate.getFullYear(), triggerDate.getMonth(), triggerDate.getDate() + batch.dayOffset);
+  const targetDate = datePart(target);
+  const triggerMs = triggerDate.getTime();
   const [rows] = await pool.query(
     `SELECT l.id AS lesson_id, l.slot_date, l.start_time,
             COALESCE(l.title,c.title) AS course_title, t.name AS teacher_name,
@@ -421,33 +400,63 @@ async function scanReminders() {
      LEFT JOIN courses c ON c.id=l.course_id
      LEFT JOIN teachers t ON t.id=l.teacher_id
      LEFT JOIN classrooms cr ON cr.id=l.classroom_id
-     WHERE l.lesson_status='normal'
-       AND l.slot_date BETWEEN ? AND ?
-       AND (l.slot_date > ? OR (l.slot_date = ? AND l.start_time >= ?))
-       AND (l.slot_date < ? OR (l.slot_date = ? AND l.start_time <= ?))`,
-    [fromDate, toDate, fromDate, fromDate, fromTime, toDate, toDate, toTime]
+     WHERE l.lesson_status='normal' AND l.slot_date=?`,
+    [targetDate]
   );
   for (const r of rows) {
     const startMs = localStartMillis(r);
-    if (!startMs || startMs <= now) continue;
-    for (const { key, sendAt: calcSendAt } of REMINDERS) {
-      const sendAt = calcSendAt(r, startMs);
-      if (sendAt == null || sendAt < now || sendAt >= now + SCAN_INTERVAL_MS) continue;
-      scheduleReminder(r, key, Math.max(0, sendAt - now));
-    }
+    if (startMs == null || startMs <= triggerMs) continue;
+    try { await sendReminder(r, batch.key); } catch { /* 单次失败不影响其它提醒 */ }
   }
 }
 
-let scanning = false;
-async function runScan() {
-  if (scanning) return;
-  scanning = true;
-  try { await scanReminders(); }
-  catch { /* 单次扫描失败不影响下一次 */ }
-  finally { scanning = false; }
+// 计算下一个触发点：今天 07:00 / 22:00 中还没到的最早一个，都过了就是明天 07:00。
+function nextTrigger(now = new Date()): Trigger {
+  for (const b of REMIND_BATCHES) {
+    const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), b.hour, 0, 0);
+    if (at.getTime() > now.getTime()) return { batch: b, at };
+  }
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  return { batch: MORNING_BATCH, at: new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 7, 0, 0) };
+}
+
+// 计算最近一个已过去的触发点，用于启动时短窗口补发。
+function lastTrigger(now = new Date()): Trigger {
+  let best: Trigger | null = null;
+  for (const b of REMIND_BATCHES) {
+    const at = new Date(now.getFullYear(), now.getMonth(), now.getDate(), b.hour, 0, 0);
+    if (at.getTime() <= now.getTime() && (!best || at.getTime() > best.at.getTime())) best = { batch: b, at };
+  }
+  if (!best) {
+    const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+    best = { batch: EVENING_BATCH, at: new Date(yesterday.getFullYear(), yesterday.getMonth(), yesterday.getDate(), 22, 0, 0) };
+  }
+  return best;
+}
+
+let firing = false;
+async function runBatch(batch, at) {
+  if (firing) return;
+  firing = true;
+  try { await fireBatch(batch, at); }
+  catch (e) { console.error('[reminder] batch failed', { key: batch.key, error: e && e.message }); }
+  finally { firing = false; }
+}
+
+// 链式单次定时器：每次只挂一个触发点，触发后再挂下一个。无轮询、无常驻扫描。
+function scheduleNext() {
+  const { batch, at } = nextTrigger();
+  const timer = setTimeout(async () => {
+    await runBatch(batch, at);
+    scheduleNext();
+  }, Math.max(0, at.getTime() - Date.now()));
+  timer.unref();
 }
 
 export function startReminderScheduler() {
-  setTimeout(runScan, 15000).unref();
-  setInterval(runScan, SCAN_INTERVAL_MS).unref();
+  // 启动补发：仅覆盖刚错过的 15 分钟窗口，避免部署/重启刚好卡在整点导致整批漏发。
+  const recent = lastTrigger();
+  const elapsed = Date.now() - recent.at.getTime();
+  if (elapsed >= 0 && elapsed <= CATCHUP_MS) runBatch(recent.batch, recent.at).then(scheduleNext);
+  else scheduleNext();
 }

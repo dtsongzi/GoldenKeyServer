@@ -74,7 +74,7 @@ export async function ensureSchema() {
       id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
       member_id INT NOT NULL COMMENT '学员',
       lesson_id INT NOT NULL COMMENT '课次',
-      template_key VARCHAR(20) NOT NULL COMMENT 'checkin/remind6h/remind2h',
+      template_key VARCHAR(20) NOT NULL COMMENT 'checkin/remind_time_one/remind_time_two',
       quota INT NOT NULL DEFAULT 0 COMMENT '剩余可发送次数',
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
@@ -86,7 +86,7 @@ export async function ensureSchema() {
       id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
       member_id INT NOT NULL,
       lesson_id INT NOT NULL,
-      kind VARCHAR(20) NOT NULL COMMENT 'remind6h/remind2h',
+      kind VARCHAR(20) NOT NULL COMMENT 'remind_time_one/remind_time_two',
       created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
       UNIQUE KEY uk_notice (member_id, lesson_id, kind)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='通知发送去重记录'
@@ -94,7 +94,7 @@ export async function ensureSchema() {
   // 管理后台「消息推送 → 模板配置」：DB 优先，WX_TMPL_* 环境变量作为首次部署兜底。
   await pool.query(`
     CREATE TABLE IF NOT EXISTS notification_templates (
-      template_key VARCHAR(20) NOT NULL PRIMARY KEY COMMENT 'checkin/remind6h/remind2h',
+      template_key VARCHAR(20) NOT NULL PRIMARY KEY COMMENT 'checkin/remind_time_one/remind_time_two',
       template_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT '微信订阅模板 ID',
       field_map TEXT NULL COMMENT '字段映射 JSON：{"course":"thing5",...}',
       updated_by INT NULL COMMENT '最后修改的管理员 user id',

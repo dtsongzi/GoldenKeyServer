@@ -1752,7 +1752,7 @@ api.get('/api/app/records', authenticate, requireRole('student'), async (req, re
 });
 
 // 小程序订阅消息：下发齐全的模板 ID（配置缺失时用内置兜底补齐），授权结果按课次记账。
-// 课前 6 小时 / 前一天 22:00 共用日程提醒模板 ID，按 templateId 去重，避免小程序授权接口收到重复 ID。
+// 当天 07:00 / 前一天 22:00 共用日程提醒模板 ID，按 templateId 去重，避免小程序授权接口收到重复 ID。
 api.get('/api/app/subscribe/templates', authenticate, requireRole('student'), (req, res) => {
   res.json(subscribeTemplateList());
 });
@@ -2675,6 +2675,6 @@ ensureErrorLogsTable();
 ensureOpsTables();
 cleanupOpsTables();
 setInterval(cleanupOpsTables, 60 * 60 * 1000).unref();
-// 上课提醒（课前 6 小时 / 前一天 22:00）：每小时扫描一次登记，到点由短定时器精确发送；过期不补发。无模板配置时仍写站内消息。
+// 上课提醒（当天 07:00 / 前一天 22:00）：每天两个固定时刻触发，按 slot_date 精确查课；过期不补发。无模板配置时仍写站内消息。
 startReminderScheduler();
 app.listen(PORT, () => console.log(`🎹 GoldenKey server on http://localhost:${PORT}${API_PREFIX}/api`));
