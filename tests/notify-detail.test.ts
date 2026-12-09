@@ -13,12 +13,12 @@ test('有限课次、不限时间：学员 + 已上/剩余课次', () => {
   assert.ok(len(s) <= 20, `实际 ${len(s)} 字`);
 });
 
-test('不限课次、限制时间：学员 + 有效期，5 字姓名与完整年份都保留', () => {
+test('不限课次、限制时间：学员 + 空格 + 有效期，两位年份且不超过 20 字', () => {
   const s = checkinDetail({
     student: '点点子涵一', unlimitedLessons: 1, validUntil: '2027-12-31',
   });
-  assert.equal(s, '点点子涵一有效期至2027年12月31日');
-  assert.equal(len(s), 20);
+  assert.equal(s, '点点子涵一 有效期至27年12月31日');
+  assert.equal(len(s), 19);
 });
 
 test('超长姓名与三位课次仍硬截到 20 字', () => {

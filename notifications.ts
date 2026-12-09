@@ -279,12 +279,12 @@ export async function writeMessage(conn, memberId, type, title, content, related
 // 打卡提醒统一使用日程提醒模板：课程名称 / 上课时间 / 上课地点 / 上课教师 / 备注说明。
 // 备注说明按课程类型填充：
 //   有限课次、不限时间：学员 已上X次课/剩余Y次
-//   不限课次、限制时间：学员有效期至YYYY年M月D日（不留空格，保证 5 字姓名 + 完整日期正好 20 字）
+//   不限课次、限制时间：学员 有效期至YY年M月D日（两位年份 + 空格，5 字姓名时最长 19 字）
 // 微信 thing 字段按 Unicode 码点限 20 字；先按语义精简，最后仍硬截到 20。
 function formatValidUntil(value) {
   const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(value || '').trim().slice(0, 10));
   if (!m || m[1] == null || m[2] == null || m[3] == null) return '';
-  return `${m[1]}年${Number(m[2])}月${Number(m[3])}日`;
+  return `${m[1].slice(-2)}年${Number(m[2])}月${Number(m[3])}日`;
 }
 
 export function checkinDetail(ctx) {
@@ -293,7 +293,7 @@ export function checkinDetail(ctx) {
   const valid = formatValidUntil(ctx?.validUntil);
   let text: string;
   if (unlimited && valid) {
-    text = `${name}有效期至${valid}`;
+    text = `${name} 有效期至${valid}`;
   } else if (unlimited) {
     text = `${name} 不限课次`;
   } else {
