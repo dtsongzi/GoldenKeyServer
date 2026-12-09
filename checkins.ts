@@ -5,7 +5,7 @@
 // 仅 normal/makeup 累加学员课次；两种取消只记状态，不扣课次。
 // 教师只能看/打卡自己的课；管理员可指定 teacherId 查看任意教师。
 import pool from './db.js';
-import { adjustUsedHoursByLesson, currentSemester } from './semesters.js';
+import { adjustUsedHoursByLesson, currentSemester, defaultValidUntil } from './semesters.js';
 import { notifyCheckin } from './notifications.js';
 
 const dateOk = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
@@ -17,7 +17,7 @@ function todayStr() {
 
 const SELECT_LESSON = `
   SELECT l.id, l.course_id, COALESCE(l.title, c.title) AS title, c.duration_min,
-         c.unlimited_lessons AS course_unlimited_lessons,
+         c.unlimited_lessons AS course_unlimited_lessons, c.valid_months,
          l.teacher_id, t.name AS teacher_name, l.classroom_id, cr.name AS classroom_name,
          l.slot_date, l.start_time, l.end_time, l.lesson_status, l.remark, l.semester_id,
          ck.id AS checkin_id, ck.checked_at, ck.note AS checkin_note, ck.type AS checkin_raw_type,
@@ -133,9 +133,11 @@ async function notifyLessonCheckin(lessonId, memberIds) {
     const timeText = `${l.slot_date} ${String(l.start_time || '').slice(0, 5)}`;
     for (const memberId of ids) {
       const [h] = await pool.query(
-        `SELECT sh.total_lessons,sh.used_lessons,sh.unlimited_lessons,sh.valid_until,m.name AS student_name
+        `SELECT sh.total_lessons,sh.used_lessons,sh.unlimited_lessons,sh.valid_until,m.name AS student_name,
+                (SELECT MAX(e.reviewed_at) FROM enrollments e
+                  WHERE e.member_id=? AND e.course_id=? AND e.status=1) AS approved_at
          FROM student_course_hours sh JOIN members m ON m.id=sh.member_id
-         WHERE sh.member_id=? AND sh.course_id=?`, [memberId, l.course_id]
+         WHERE sh.member_id=? AND sh.course_id=?`, [memberId, l.course_id, memberId, l.course_id]
       );
       const row = h[0] || {};
       const unlimited = Number(row.unlimited_lessons || 0) === 1 || Number(l.course_unlimited_lessons || 0) === 1;
@@ -147,7 +149,8 @@ async function notifyLessonCheckin(lessonId, memberIds) {
         course: l.title || '课程', time: timeText, place: l.classroom_name || '地点待定',
         teacher: l.teacher_name || '', student: row.student_name || '',
         durationMin: l.duration_min, usedText, remainingText,
-        unlimitedLessons: unlimited ? 1 : 0, validUntil: row.valid_until,
+        unlimitedLessons: unlimited ? 1 : 0,
+        validUntil: row.valid_until || defaultValidUntil(row.approved_at, l.valid_months),
       });
     }
   } catch { /* 通知失败不影响打卡结果 */ }

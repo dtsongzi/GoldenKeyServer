@@ -6,7 +6,7 @@ import { mountLessons, setLessonStudents } from './lessons.js';
 import { subscribeTemplateList, REQUIRED_TEMPLATE_KEYS, grantQuota, loadTemplateConfig, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
-import { mountSemesters, ensureCourseHours, rollbackLessonHoursBatch } from './semesters.js';
+import { mountSemesters, ensureCourseHours, defaultValidUntil, rollbackLessonHoursBatch } from './semesters.js';
 import { ensureErrorLogsTable, recordError, mountErrorLogs } from './error-logs.js';
 import { ensureOpsTables, cleanupOpsTables, recordApiRequest, mountOps, recordAudit } from './ops.js';
 import { mountPush } from './push.js';
@@ -426,16 +426,19 @@ function courseLimitsOf(b) {
 async function bookingQuotaError(memberId, courseId, lessonIds, conn: any = null) {
   const run = conn ? (sql, params) => conn.query(sql, params) : q;
   const [rows] = await run(
-    `SELECT c.total_lessons AS course_total, c.unlimited_lessons AS course_unlimited,
-            h.total_lessons, h.used_lessons, h.unlimited_lessons, h.valid_until
+    `SELECT c.total_lessons AS course_total, c.unlimited_lessons AS course_unlimited, c.valid_months,
+            h.total_lessons, h.used_lessons, h.unlimited_lessons, h.valid_until,
+            (SELECT MAX(e.reviewed_at) FROM enrollments e
+              WHERE e.member_id=? AND e.course_id=c.id AND e.status=1) AS approved_at
      FROM courses c
      LEFT JOIN student_course_hours h ON h.member_id=? AND h.course_id=c.id
      WHERE c.id=?`,
-    [memberId, courseId]
+    [memberId, memberId, courseId]
   );
   if (!rows.length) return '课程不存在';
   const s = rows[0];
-  if (s.valid_until && String(s.valid_until) < todayStr()) return '课程有效期已结束，不能继续预约';
+  const validUntil = s.valid_until || defaultValidUntil(s.approved_at, s.valid_months);
+  if (validUntil && String(validUntil) < todayStr()) return '课程有效期已结束，不能继续预约';
   const unlimited = Number(s.unlimited_lessons || s.course_unlimited || 0) === 1;
   if (unlimited) return null;
   const total = Number(s.total_lessons ?? s.course_total ?? 0);
@@ -573,7 +576,8 @@ async function courseDetail(courseId, user) {
     `SELECT m.id, m.name, m.phone, e.id AS enrollment_id,
             COALESCE(sh.total_lessons, c.total_lessons, 0) AS total_lessons,
             COALESCE(sh.used_lessons, 0) AS used_lessons,
-            sh.unlimited_lessons, sh.valid_until,
+            COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0) AS unlimited_lessons,
+            sh.valid_until, e.reviewed_at AS approved_at, c.valid_months,
             CASE WHEN COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0)=1 THEN -1
                  ELSE GREATEST(COALESCE(sh.total_lessons, c.total_lessons, 0)-COALESCE(sh.used_lessons, 0), 0) END AS remaining_lessons,
             COALESCE(sh.total_hours, c.hours, 0) AS total_hours,
@@ -588,8 +592,13 @@ async function courseDetail(courseId, user) {
      ORDER BY m.name, m.phone`,
     [courseId]
   );
+  // 教师未手动设置截止日期时，按报名通过日 +1 天 + 课程有效期月数自动兜底，与学生管理口径一致。
+  const view = students.map((s) => ({
+    ...s,
+    valid_until: s.valid_until || defaultValidUntil(s.approved_at, s.valid_months),
+  }));
   // 课次分布已统一到「上课记录」页：由 records 接口按同一筛选条件生成
-  return { course, students };
+  return { course, students: view };
 }
 api.get('/api/admin/courses/:id/detail', authenticate, requireRole('admin'), async (req, res) => {
   const d = await courseDetail(req.params.id, req.user);
@@ -2418,8 +2427,11 @@ async function reviewEnrollment(id, user, action, note) {
     [status, note || null, user.uid || null, user.role || 'teacher', id]
   );
   const pass = status === ENROLL_APPROVED;
-  // 报名通过：初始化该学员这门课的课时台账（总课时取课程默认，与学期无关）
-  if (pass) await ensureCourseHours(row.member_id, row.course_id);
+  // 报名通过：初始化该学员这门课的课时台账（有效期从审核通过日的次日与课程有效期月数推算）
+  if (pass) {
+    const [fresh] = await q('SELECT reviewed_at FROM enrollments WHERE id=?', [id]);
+    await ensureCourseHours(row.member_id, row.course_id, fresh?.[0]?.reviewed_at);
+  }
   await q(
     `INSERT INTO messages (member_id,type,title,content,related_id) VALUES (?,?,?,?,?)`,
     [
@@ -2502,6 +2514,7 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
             COALESCE(os.open_slots,0) AS open_slots,
             e.status AS enroll_status, e.id AS enrollment_id, e.review_note,
             sh.total_lessons, sh.used_lessons, sh.unlimited_lessons, sh.valid_until,
+            c.valid_months, e.reviewed_at AS approved_at,
             CASE WHEN COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0)=1 THEN -1
                  ELSE GREATEST(COALESCE(sh.total_lessons,c.total_lessons,0)-COALESCE(sh.used_lessons,0),0) END AS remaining_lessons,
             sh.total_hours, sh.used_hours,
@@ -2522,6 +2535,7 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
     const s = r.enroll_status == null ? -1 : r.enroll_status;
     return {
       ...r,
+      valid_until: r.valid_until || defaultValidUntil(r.approved_at, r.valid_months),
       enrollStatus: s,
       enrolled: s === ENROLL_APPROVED,
       enrollText: s === -1 ? '未报名' : (ENROLL_STATUS[s] || '未知'),

@@ -6,6 +6,27 @@ import pool from './db.js';
 
 const dateOk = (s) => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const pad2 = (n) => String(n).padStart(2, '0');
+const dateStr = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+// 报名通过后的第一天为起算日：截止日期 = 通过日期 + 1 天 + 课程有效期月数。
+// valid_months <= 0 表示不限，返回 null。按 UTC 计算并做月末夹取，避免时区与 1/31 + 1 月溢出问题。
+function addMonthsClamped(d: Date, months: number) {
+  const y = d.getUTCFullYear(), mo = d.getUTCMonth(), day = d.getUTCDate();
+  const target = new Date(Date.UTC(y, mo + months, 1));
+  const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  target.setUTCDate(Math.min(day, last));
+  return target;
+}
+export function defaultValidUntil(reviewedAt, validMonths) {
+  const months = Number(validMonths || 0);
+  if (!Number.isInteger(months) || months <= 0) return null;
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(reviewedAt || '').trim());
+  if (!m || m[1] == null || m[2] == null || m[3] == null) return null;
+  const start = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + 1));
+  const end = addMonthsClamped(start, months);
+  return `${end.getUTCFullYear()}-${pad2(end.getUTCMonth() + 1)}-${pad2(end.getUTCDate())}`;
+}
 
 // 当前学期：优先取 is_current=1；没有时退回「今天所在且启用」的学期；再没有取最近的一个启用学期
 export async function currentSemester() {
@@ -43,8 +64,9 @@ export async function resolveSemesterSlot(slotDate, givenId) {
 }
 
 // 报名审核通过时初始化课次台账：总课次取 courses.total_lessons，总时长取 courses.hours（仅教师统计）。
-// 不限课时 / 有效期由课程配置写入；已存在台账只补 0 值，不覆盖管理员手工修正过的数据。
-export async function ensureCourseHours(memberId, courseId) {
+// 有效期按「报名通过后的第一天 + 课程有效期月数」自动得出；教师手动改过的值不会被覆盖。
+// 已存在台账只补 0 / NULL 值，不覆盖管理员手工修正过的数据。
+export async function ensureCourseHours(memberId, courseId, reviewedAt?: any) {
   if (!memberId || !courseId) return;
   const [c] = await pool.query(
     'SELECT hours,total_lessons,unlimited_lessons,valid_months FROM courses WHERE id=?', [courseId]
@@ -53,13 +75,7 @@ export async function ensureCourseHours(memberId, courseId) {
   const lessons = Number(c[0]?.total_lessons || 0);
   const unlimited = Number(c[0]?.unlimited_lessons || 0) === 1 ? 1 : 0;
   const months = Number(c[0]?.valid_months || 0);
-  let validUntil: any = null;
-  if (months > 0) {
-    const d = new Date();
-    d.setMonth(d.getMonth() + months);
-    const p = (n) => String(n).padStart(2, '0');
-    validUntil = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-  }
+  const validUntil = defaultValidUntil(reviewedAt || dateStr(new Date()), months);
   await pool.query(
     `INSERT INTO student_course_hours
        (member_id,course_id,total_lessons,unlimited_lessons,valid_until,used_lessons,total_hours,used_hours)
@@ -138,12 +154,13 @@ export async function rollbackLessonHoursBatch(lessonIds, conn) {
   return rows.length;
 }
 
-// 台账视图：对外一律课次数；小时字段保留仅供教师总体时长统计
+// 台账视图：对外一律课次数；小时字段保留仅供教师总体时长统计。
+// 教师未手动设置截止日期时，按报名审核通过日 +1 天 + 课程有效期月数实时兜底，保证各页面口径一致。
 async function hoursView(rows) {
   return rows.map((r) => {
     const total = Number(r.total_lessons || 0);
     const used = Number(r.used_lessons || 0);
-    const unlimited = Number(r.unlimited_lessons || 0) === 1;
+    const unlimited = Number(r.unlimited_lessons || r.course_unlimited || 0) === 1;
     const remaining = unlimited ? -1 : Math.max(total - used, 0);
     return {
       ...r,
@@ -151,6 +168,7 @@ async function hoursView(rows) {
       used_lessons: used,
       unlimited_lessons: unlimited ? 1 : 0,
       remaining_lessons: remaining,
+      valid_until: r.valid_until || defaultValidUntil(r.approved_at, r.valid_months),
       total_hours: round2(r.total_hours),
       used_hours: round2(r.used_hours),
       remaining_hours: round2(Math.max(round2(r.total_hours) - round2(r.used_hours), 0)),
@@ -253,7 +271,11 @@ export function mountSemesters(api, { authenticate, requireRole }) {
     if (req.user.role === 'teacher') { where.push('c.teacher_id=?'); p.push(req.user.teacherId); }
     const [rows] = await pool.query(
       `SELECT h.*, m.name AS member_name, m.phone AS member_phone,
-              c.title AS course_title, c.hours AS course_hours, t.name AS teacher_name
+              c.title AS course_title, c.hours AS course_hours,
+              c.unlimited_lessons AS course_unlimited, c.valid_months,
+              (SELECT MAX(e.reviewed_at) FROM enrollments e
+                WHERE e.member_id=h.member_id AND e.course_id=h.course_id AND e.status=1) AS approved_at,
+              t.name AS teacher_name
        FROM student_course_hours h
        JOIN members m ON m.id=h.member_id
        JOIN courses c ON c.id=h.course_id
@@ -267,8 +289,9 @@ export function mountSemesters(api, { authenticate, requireRole }) {
     const memberId = Number(req.params.memberId);
     const courseId = Number(req.params.courseId);
     const b = req.body || {};
-    if (b.total_lessons == null && b.used_lessons == null && b.total_hours == null && b.used_hours == null) {
-      return res.status(400).json({ error: '请提供总课次数或已上课次数' });
+    if (b.total_lessons == null && b.used_lessons == null && b.total_hours == null && b.used_hours == null
+        && !Object.prototype.hasOwnProperty.call(b, 'valid_until')) {
+      return res.status(400).json({ error: '请提供总课次数、已上课次数或有效期截止日期' });
     }
     if (req.user.role === 'teacher') {
       const [own] = await pool.query('SELECT teacher_id FROM courses WHERE id=?', [courseId]);
@@ -298,6 +321,18 @@ export function mountSemesters(api, { authenticate, requireRole }) {
       if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: '已上时长须为非负数字' });
       sets.push('used_hours=?'); vals.push(round2(v));
     }
+    // 有效期截止日期：传 null / 空串表示清除手动设置（回到自动兜底或不限）
+    if (Object.prototype.hasOwnProperty.call(b, 'valid_until')) {
+      if (b.valid_until == null || b.valid_until === '') {
+        sets.push('valid_until=NULL');
+      } else {
+        const s = String(b.valid_until).slice(0, 10);
+        if (!dateOk(s) || Number.isNaN(Date.parse(`${s}T00:00:00Z`))) {
+          return res.status(400).json({ error: '有效期截止日期格式须为 YYYY-MM-DD' });
+        }
+        sets.push('valid_until=?'); vals.push(s);
+      }
+    }
     // 台账不存在则先补一条（总课次/时长取课程默认值），再按传入字段更新
     await pool.query(
       `INSERT INTO student_course_hours (member_id,course_id,total_lessons,used_lessons,total_hours,used_hours)
@@ -320,7 +355,11 @@ export function mountSemesters(api, { authenticate, requireRole }) {
   // ---- 学员端：我的课程课时 ----
   api.get('/api/app/my/course-hours', authenticate, requireRole('student'), async (req, res) => {
     const [rows] = await pool.query(
-      `SELECT h.*, c.title AS course_title, c.category, t.name AS teacher_name
+      `SELECT h.*, c.title AS course_title, c.category,
+              c.unlimited_lessons AS course_unlimited, c.valid_months,
+              (SELECT MAX(e.reviewed_at) FROM enrollments e
+                WHERE e.member_id=h.member_id AND e.course_id=h.course_id AND e.status=1) AS approved_at,
+              t.name AS teacher_name
        FROM student_course_hours h
        JOIN courses c ON c.id=h.course_id
        LEFT JOIN teachers t ON t.id=c.teacher_id

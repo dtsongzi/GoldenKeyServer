@@ -486,7 +486,7 @@ CREATE TABLE IF NOT EXISTS student_course_hours (
   course_id INT NOT NULL COMMENT '课程',
   total_lessons INT NOT NULL DEFAULT 0 COMMENT '总课次数',
   unlimited_lessons TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名时由课程配置写入',
-  valid_until DATE NULL COMMENT '有效期截止日，报名审核通过时按课程配置写入；NULL=不限',
+  valid_until DATE NULL COMMENT '有效期截止日；NULL=未手动设置，按报名通过日次日+课程有效期月数自动计算',
   used_lessons INT NOT NULL DEFAULT 0 COMMENT '已上课次数',
   total_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '总时长（小时，仅教师统计用）',
   used_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '已上时长（小时，仅教师统计用）',
@@ -634,7 +634,7 @@ SQL
       "courses|unlimited_lessons|TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名台账不再按课次限制'" \
       "courses|valid_months|INT NOT NULL DEFAULT 0 COMMENT '有效期月数：0不限 3/6/12/24'" \
       "student_course_hours|unlimited_lessons|TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名时由课程配置写入'" \
-      "student_course_hours|valid_until|DATE NULL COMMENT '有效期截止日；NULL=不限'"; do
+      "student_course_hours|valid_until|DATE NULL COMMENT '有效期截止日；NULL=未手动设置，按报名通过次日+课程有效期月数自动计算'"; do
       IFS='|' read -r t_name c_name c_def <<< "$spec"
       col_count="$(mysql "${APP_CONN[@]}" -N -B -e \
         "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='$DB_NAME' AND TABLE_NAME='$t_name' AND COLUMN_NAME='$c_name'" 2>/dev/null || echo 0)"
