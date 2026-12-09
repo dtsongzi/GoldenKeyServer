@@ -6,7 +6,7 @@ import {
 } from './notifications.js';
 
 const LABELS = {
-  checkin: '学员考勤通知',
+  checkin: '打卡提醒（日程提醒）',
   remind_time_one: '上课提醒（当天7:00）',
   remind_time_two: '上课提醒（前一天22:00）',
 };

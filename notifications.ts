@@ -5,12 +5,13 @@ import pool from './db.js';
 
 const TEMPLATE_KEYS = ['checkin', 'remind_time_one', 'remind_time_two'];
 export const REQUIRED_TEMPLATE_KEYS = TEMPLATE_KEYS;
-// 内置兜底模板 ID：配置缺失时补齐，保证订阅授权弹窗一次请求齐全。
-// 与 sync-github-secrets-goldenkey.sh、小程序 utils/config.ts 保持一致。
+// 内置兜底模板 ID：三类提醒统一使用「日程提醒」模板，配置缺失时补齐，保证订阅授权一次请求齐全。
+// 与 sync-github-secrets-goldenkey.sh 保持一致。内部 key 仍分开，用于额度/去重与推送场景区分。
+const SCHEDULE_TEMPLATE_ID = 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8';
 const FALLBACK_TEMPLATE_ID = {
-  checkin: 'G1zqbS90A2EXxOjEuxV89j_N5QjijASCsDypAodFXrw',
-  remind_time_one: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
-  remind_time_two: 'w0WCcV9wAOnvYkpPz8jyZ5AcRW2QHaqBlPXJvFirHM8',
+  checkin: SCHEDULE_TEMPLATE_ID,
+  remind_time_one: SCHEDULE_TEMPLATE_ID,
+  remind_time_two: SCHEDULE_TEMPLATE_ID,
 };
 // 环境变量名已与内部 key 对齐为 WX_TMPL_REMIND_TIME_ONE/TWO；
 // 同时保留历史 WX_TMPL_REMIND_6H/2H 兜底，避免旧环境尚未同步 Secrets 时失效。
@@ -74,10 +75,9 @@ function fieldMapping() {
   return result;
 }
 
-// 模板字段映射由 WX_TMPL_FIELDS 按 key 配置，例如：
-// {"checkin":{"course":"thing5","duration":"thing2","detail":"thing4"},
-//  "remind_time_one":{"course":"thing21","time":"time19","place":"thing20","teacher":"thing22","detail":"thing4"}}
-// 语义字段：course 课程名 / time 上课时间 / place 地点 / teacher 教师 / duration 课程时长 / detail 备注或温馨提示。
+// 模板字段映射由 WX_TMPL_FIELDS 按 key 配置；三类提醒统一使用日程提醒的五个占位：
+// course=课程名称 / time=上课时间 / place=上课地点 / teacher=上课教师 / detail=备注说明。
+// 例：{"checkin":{"course":"thing21","time":"time19","place":"thing20","teacher":"thing22","detail":"thing4"}}
 // thing* 限 20 字，time* / date* 保留原值（需符合微信时间格式）。
 function messageData(key, ctx) {
   const map = fieldMapping()[key] || {};
@@ -154,8 +154,7 @@ export function configuredTemplates() {
 }
 
 // 订阅授权必须用「齐全」的模板列表：配置缺失时用内置兜底补齐，再按 templateId 去重。
-// 考勤通知（checkin）与上课提醒（remind_time_one/remind_time_two 共用 ID）两类都要一次授权，
-// 否则只授权其中一类时，另一类消息会因无额度永远发不出去。
+// 三类提醒统一使用日程提醒模板，去重后只剩一个模板 ID，一次授权即可覆盖打卡与两种上课提醒。
 export function subscribeTemplateList() {
   const ids = templateIds();
   const seen = new Set<string>();
@@ -181,11 +180,10 @@ const FIELD_META = {
   detail: { label: '备注说明' },
 };
 const TEMPLATE_FIELD_ORDER = {
-  checkin: ['course', 'duration', 'detail'],
+  checkin: ['course', 'time', 'place', 'teacher', 'detail'],
   remind_time_one: ['course', 'time', 'place', 'teacher', 'detail'],
   remind_time_two: ['course', 'time', 'place', 'teacher', 'detail'],
 };
-const FIELD_LABEL_OVERRIDE = { checkin: { detail: '温馨提示' } };
 
 // 配置编辑器用：列出模板应有的全部字段（即使还没配占位），code 为空表示待配置。
 export function templateFieldMeta(key) {
@@ -196,7 +194,7 @@ export function templateFieldMeta(key) {
     return {
       name,
       code,
-      label: (FIELD_LABEL_OVERRIDE[key] || {})[name] || FIELD_META[name]?.label || name,
+      label: FIELD_META[name]?.label || name,
       type: FIELD_META[name]?.type || (isTime ? 'time' : 'text'),
       maxLength: isTime ? null : 20,
     };
@@ -278,33 +276,52 @@ export async function writeMessage(conn, memberId, type, title, content, related
   );
 }
 
-// 教师打卡成功后调用（事务提交后）：给每位已确认学员写站内消息，并尝试发订阅消息。
-// usedText / remainingText 为「X 节」或「不限」，由调用方按学员台账扣课后的最新值算好。
-// 模板2（学习结束提醒）：课程名称=thing5 / 学习时长=thing2（课程时长）/ 温馨提示=thing4（师生 + 课时）。
-// 微信 thing 字段上限 20 个字符（按 Unicode 码点计，中文一个算一个）；提示里同时塞教师名、学员名和课时，
-// 必须精简：师生名各截到 5 字并去重，课时用「已X/剩Y」紧凑写法，整体再截到 20 字，保证不超限。
-// 完整课时与师生信息仍写在站内消息里，微信卡片只放得下多少放多少。
-function checkinDetail(teacher, student, usedText, remainingText) {
-  const clip = (s, max) => Array.from(String(s || '').trim()).slice(0, max).join('');
-  const who = [clip(teacher, 5), clip(student, 5)].filter(Boolean).join('/');
-  const hours = `已${usedText || '—'}/剩${remainingText || '—'}`;
-  const text = who ? `${who} ${hours}` : hours;
+// 打卡提醒统一使用日程提醒模板：课程名称 / 上课时间 / 上课地点 / 上课教师 / 备注说明。
+// 备注说明按课程类型填充：
+//   有限课次、不限时间：学员 已上X次课/剩余Y次
+//   不限课次、限制时间：学员有效期至YYYY年M月D日（不留空格，保证 5 字姓名 + 完整日期正好 20 字）
+// 微信 thing 字段按 Unicode 码点限 20 字；先按语义精简，最后仍硬截到 20。
+function formatValidUntil(value) {
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(value || '').trim().slice(0, 10));
+  if (!m || m[1] == null || m[2] == null || m[3] == null) return '';
+  return `${m[1]}年${Number(m[2])}月${Number(m[3])}日`;
+}
+
+export function checkinDetail(ctx) {
+  const name = Array.from(String(ctx?.student || '').trim()).slice(0, 5).join('');
+  const unlimited = Number(ctx?.unlimitedLessons || 0) === 1;
+  const valid = formatValidUntil(ctx?.validUntil);
+  let text: string;
+  if (unlimited && valid) {
+    text = `${name}有效期至${valid}`;
+  } else if (unlimited) {
+    text = `${name} 不限课次`;
+  } else {
+    const used = String(ctx?.usedText || '—');
+    const remaining = String(ctx?.remainingText || '—');
+    text = `${name} 已上${used}次课/剩余${remaining}次`;
+  }
   return Array.from(text).slice(0, 20).join('');
 }
 
+// 教师打卡成功后调用（事务提交后）：给每位已确认学员写站内消息，并尝试发订阅消息。
+// 完整信息写站内消息，微信卡片只放日程提醒模板的五个字段。
 export async function notifyCheckin(memberIds, lessonId, ctx) {
   const ids = [...new Set((memberIds || []).map(Number).filter(Boolean))];
   const course = ctx.course || '课程';
   const time = ctx.time || '';
-  const hoursText = `已上 ${ctx.usedText || '—'} 节 / 剩余 ${ctx.remainingText || '—'}`;
+  const place = ctx.place || '地点待定';
+  const teacher = ctx.teacher || '';
+  const usedText = ctx.usedText || '—';
+  const remainingText = ctx.remainingText || '—';
+  const hoursText = `已上 ${usedText} 节 / 剩余 ${remainingText} 节`;
   const duration = durationText(ctx.durationMin);
-  // 温馨提示：教师 / 学员 + 精简课时，硬限 20 字；完整内容走站内消息。
-  const detail = checkinDetail(ctx.teacher, ctx.student, ctx.usedText, ctx.remainingText);
+  const detail = checkinDetail(ctx);
   for (const memberId of ids) {
-    const content = `到课（消耗 1 节）\n${hoursText}\n课程：${course}\n上课时间：${time}${duration ? '\n课程时长：' + duration : ''}${ctx.teacher ? '\n上课老师：' + ctx.teacher : ''}${ctx.student ? '\n学员：' + ctx.student : ''}`;
+    const content = `到课（消耗 1 节）\n${hoursText}\n课程：${course}\n上课时间：${time}\n上课地点：${place}${duration ? '\n课程时长：' + duration : ''}${teacher ? '\n上课老师：' + teacher : ''}${ctx.student ? '\n学员：' + ctx.student : ''}`;
     await writeMessage(null, memberId, 'lesson_checkin', '学员考勤通知', content, lessonId);
     await sendSubscribe(memberId, lessonId, 'checkin', {
-      course, duration, detail, page: 'pages/records/records',
+      course, time, place, teacher, detail, page: 'pages/records/records',
     });
   }
 }

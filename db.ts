@@ -96,7 +96,7 @@ export async function ensureSchema() {
     CREATE TABLE IF NOT EXISTS notification_templates (
       template_key VARCHAR(20) NOT NULL PRIMARY KEY COMMENT 'checkin/remind_time_one/remind_time_two',
       template_id VARCHAR(128) NOT NULL DEFAULT '' COMMENT '微信订阅模板 ID',
-      field_map TEXT NULL COMMENT '字段映射 JSON：{"course":"thing5",...}',
+      field_map TEXT NULL COMMENT '字段映射 JSON：{"course":"thing21",...}',
       updated_by INT NULL COMMENT '最后修改的管理员 user id',
       updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
       UNIQUE KEY uk_tmpl_key (template_key)
