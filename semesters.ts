@@ -167,6 +167,7 @@ async function hoursView(rows) {
       total_lessons: total,
       used_lessons: used,
       unlimited_lessons: unlimited ? 1 : 0,
+      course_type: unlimited ? 'time' : 'lessons',
       remaining_lessons: remaining,
       valid_until: r.valid_until || defaultValidUntil(r.approved_at, r.valid_months),
       total_hours: round2(r.total_hours),

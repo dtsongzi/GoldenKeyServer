@@ -11,6 +11,7 @@ import { ensureErrorLogsTable, recordError, mountErrorLogs } from './error-logs.
 import { ensureOpsTables, cleanupOpsTables, recordApiRequest, mountOps, recordAudit } from './ops.js';
 import { mountPush } from './push.js';
 import { hashPassword, verifyPassword } from './auth.js';
+import { normalizeCourseLimits as courseLimitsOf, courseTypeOf } from './course-types.js';
 
 // 学员初始密码：管理员重置学员密码时统一设为此值，并在学员列表展示、标记是否仍为初始密码
 const INITIAL_PASSWORD = '123456';
@@ -237,7 +238,7 @@ api.get('/api/teachers/:id/profile', async (req, res) => {
   );
   if (!t) return res.status(404).json({ error: '教师不存在或已停用' });
   const courses = await q(
-    `SELECT id,title,category,description,cover_image,price,duration_min,sort
+    `SELECT id,title,category,description,cover_image,price,duration_min,sort,unlimited_lessons,valid_months
        FROM courses WHERE teacher_id=? AND status=1 ORDER BY sort,id`,
     [req.params.id]
   );
@@ -251,7 +252,7 @@ api.get('/api/teachers/:id/profile', async (req, res) => {
     avatar: t.avatar,
     joined_at: t.joined_at,
     photos: parseTeacherPhotos(t.photos),
-    courses,
+    courses: withCourseType(courses),
   });
 });
 
@@ -261,7 +262,7 @@ api.get('/api/courses', async (req, res) => {
      FROM courses c LEFT JOIN teachers t ON c.teacher_id=t.id
      WHERE c.status=1 ORDER BY c.sort`
   );
-  res.json(rows);
+  res.json(withCourseType(rows));
 });
 api.get('/api/courses/:id', async (req, res) => {
   const [row] = await q(
@@ -270,7 +271,7 @@ api.get('/api/courses/:id', async (req, res) => {
     [req.params.id]
   );
   if (!row) return res.status(404).json({ error: 'not found' });
-  res.json({ ...row, photos: parseCoursePhotos(row.photos) });
+  res.json(withCourseType({ ...row, photos: parseCoursePhotos(row.photos) }));
 });
 
 // 会员档案 / 记录 / 消息（去掉 balance 不外泄）
@@ -372,7 +373,7 @@ api.get('/api/admin/courses', authenticate, requireRole('admin'), async (req, re
      FROM courses c LEFT JOIN teachers t ON c.teacher_id=t.id
      ORDER BY c.sort`
   );
-  res.json(rows);
+  res.json(withCourseType(rows));
 });
 // 课程照片：base64 data URL 的 JSON 数组，不限制张数（体积总量仍受请求体 8mb 上限约束）。
 // 与教师照片同口径：只接受 data:image/ 开头的字符串，单张截断 4MB 防止异常数据塞爆库。
@@ -411,15 +412,11 @@ function courseHoursOf(durationMin, lessons) {
 function courseDurationOf(v) {
   return Number(v) > 0 ? Number(v) : 60;
 }
-// 课程课时/有效期配置：不限课时开关 + 有效期月数（0 不限 / 3 / 6 / 12 / 24）
-function courseLimitsOf(b) {
-  const unlimited = b.unlimited_lessons === true || b.unlimited_lessons === 1 || b.unlimited_lessons === '1' ? 1 : 0;
-  const n = Number(b.valid_months ?? 0);
-  if (!Number.isInteger(n) || n < 0 || ![0, 3, 6, 12, 24].includes(n)) {
-    return { ok: false, error: '有效期只能是不限 / 3 / 6 / 12 / 24 个月' };
-  }
-  return { ok: true, unlimited, validMonths: n };
-}
+// 课程限额统一为二选一：course_type=time 限课时不限课次 / lessons 限课次不限课时。
+// 老客户端只传 unlimited_lessons 时由 courseLimitsOf（course-types.ts）推断并归一化。
+const withCourseType = (rows: any) => Array.isArray(rows)
+  ? rows.map((r) => ({ ...r, course_type: courseTypeOf(r) }))
+  : (rows ? { ...rows, course_type: courseTypeOf(rows) } : rows);
 
 // 预约前的课时/有效期硬校验：不限课时只看有效期；有限课时还要扣掉已上 + 在途预约。
 // 返回 null 表示可预约，否则返回给前端的错误文案。学员台账未建时按课程默认课次兜底。
@@ -437,10 +434,13 @@ async function bookingQuotaError(memberId, courseId, lessonIds, conn: any = null
   );
   if (!rows.length) return '课程不存在';
   const s = rows[0];
-  const validUntil = s.valid_until || defaultValidUntil(s.approved_at, s.valid_months);
-  if (validUntil && String(validUntil) < todayStr()) return '课程有效期已结束，不能继续预约';
+  // 限课时不限课次：只看有效期；限课次不限课时：只看课次，不再检查有效期。
   const unlimited = Number(s.unlimited_lessons || s.course_unlimited || 0) === 1;
-  if (unlimited) return null;
+  if (unlimited) {
+    const validUntil = s.valid_until || defaultValidUntil(s.approved_at, s.valid_months);
+    if (validUntil && String(validUntil) < todayStr()) return '课程有效期已结束，不能继续预约';
+    return null;
+  }
   const total = Number(s.total_lessons ?? s.course_total ?? 0);
   const used = Number(s.used_lessons || 0);
   const ids = [...new Set((lessonIds || []).map(Number).filter(Boolean))];
@@ -462,6 +462,8 @@ api.post('/api/admin/courses', authenticate, requireRole('admin'), async (req, r
   if (!lc.ok) return res.status(400).json({ error: lc.error });
   const limits = courseLimitsOf(req.body || {});
   if (!limits.ok) return res.status(400).json({ error: limits.error });
+  // 限课时课程不设总课次；限课次课程不设有效期（由 courseLimitsOf 兜底）
+  const lessons = limits.courseType === 'time' ? 0 : lc.value;
   const photoJson = coursePhotosOf(photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   const duration = courseDurationOf(duration_min);
@@ -469,7 +471,7 @@ api.post('/api/admin/courses', authenticate, requireRole('admin'), async (req, r
     `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,unlimited_lessons,valid_months,hours,teacher_id,status,sort)
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [title, category, description, cover_image, photoJson, price || 0, duration,
-     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), teacher_id || null, status ?? 1, sort || 0]
+     lessons, limits.unlimited, limits.validMonths, courseHoursOf(duration, lessons), teacher_id || null, status ?? 1, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
 });
@@ -480,13 +482,14 @@ api.put('/api/admin/courses/:id', authenticate, requireRole('admin'), async (req
   if (!lc.ok) return res.status(400).json({ error: lc.error });
   const limits = courseLimitsOf(b);
   if (!limits.ok) return res.status(400).json({ error: limits.error });
+  const lessons = limits.courseType === 'time' ? 0 : lc.value;
   const duration = courseDurationOf(b.duration_min);
   const photoJson = coursePhotosOf(b.photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   await q(
     `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,price=?,duration_min=?,total_lessons=?,unlimited_lessons=?,valid_months=?,hours=?,teacher_id=?,status=?,sort=? WHERE id=?`,
     [b.title, b.category, b.description, b.cover_image, photoJson, b.price, duration,
-     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), b.teacher_id, b.status, b.sort, req.params.id]
+     lessons, limits.unlimited, limits.validMonths, courseHoursOf(duration, lessons), b.teacher_id, b.status, b.sort, req.params.id]
   );
   res.json({ ok: true });
 });
@@ -517,7 +520,7 @@ api.put('/api/admin/courses/:id/review', authenticate, requireRole('admin'), asy
 // 教师：仅看自己的课程
 api.get('/api/teacher/courses', authenticate, requireRole('teacher'), async (req, res) => {
   const rows = await q('SELECT * FROM courses WHERE teacher_id=? ORDER BY sort', [req.user.teacherId]);
-  res.json(rows);
+  res.json(withCourseType(rows));
 });
 // 教师：提交新课申请（status=2 待审核）
 api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (req, res) => {
@@ -526,6 +529,7 @@ api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (re
   if (!lc.ok) return res.status(400).json({ error: lc.error });
   const limits = courseLimitsOf(req.body || {});
   if (!limits.ok) return res.status(400).json({ error: limits.error });
+  const lessons = limits.courseType === 'time' ? 0 : lc.value;
   const photoJson = coursePhotosOf(photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
   const duration = courseDurationOf(duration_min);
@@ -533,7 +537,7 @@ api.post('/api/teacher/courses', authenticate, requireRole('teacher'), async (re
     `INSERT INTO courses (title,category,description,cover_image,photos,price,duration_min,total_lessons,unlimited_lessons,valid_months,hours,teacher_id,status,sort)
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,2,?)`,
     [title, category, description, cover_image, photoJson, price || 0, duration,
-     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), req.user.teacherId, sort || 0]
+     lessons, limits.unlimited, limits.validMonths, courseHoursOf(duration, lessons), req.user.teacherId, sort || 0]
   );
   res.json({ ok: true, id: r.insertId });
 });
@@ -551,6 +555,7 @@ api.put('/api/teacher/courses/:id', authenticate, requireRole('teacher'), async 
   if (!lc.ok) return res.status(400).json({ error: lc.error });
   const limits = courseLimitsOf(b);
   if (!limits.ok) return res.status(400).json({ error: limits.error });
+  const lessons = limits.courseType === 'time' ? 0 : lc.value;
   const duration = courseDurationOf(b.duration_min);
   const photoJson = coursePhotosOf(b.photos);
   if (photoJson === null) return res.status(400).json({ error: '课程照片格式错误' });
@@ -558,7 +563,7 @@ api.put('/api/teacher/courses/:id', authenticate, requireRole('teacher'), async 
   await q(
     `UPDATE courses SET title=?,category=?,description=?,cover_image=?,photos=?,duration_min=?,total_lessons=?,unlimited_lessons=?,valid_months=?,hours=? WHERE id=?`,
     [title, String(b.category ?? ''), String(b.description ?? ''), String(b.cover_image ?? ''), photoJson, duration,
-     lc.value, limits.unlimited, limits.validMonths, courseHoursOf(duration, lc.value), req.params.id]
+     lessons, limits.unlimited, limits.validMonths, courseHoursOf(duration, lessons), req.params.id]
   );
   res.json({ ok: true });
 });
@@ -595,10 +600,11 @@ async function courseDetail(courseId, user) {
   // 教师未手动设置截止日期时，按报名通过日 +1 天 + 课程有效期月数自动兜底，与学生管理口径一致。
   const view = students.map((s) => ({
     ...s,
+    course_type: courseTypeOf(s),
     valid_until: s.valid_until || defaultValidUntil(s.approved_at, s.valid_months),
   }));
   // 课次分布已统一到「上课记录」页：由 records 接口按同一筛选条件生成
-  return { course, students: view };
+  return { course: withCourseType(course), students: view };
 }
 api.get('/api/admin/courses/:id/detail', authenticate, requireRole('admin'), async (req, res) => {
   const d = await courseDetail(req.params.id, req.user);
@@ -1798,6 +1804,7 @@ api.get('/api/app/teacher/courses', authenticate, requireRole('teacher', 'admin'
   const onlyPublished = req.user.role !== 'teacher';
   const rows = await q(
     `SELECT c.id,c.title,c.category,c.description,c.cover_image,c.duration_min,c.total_lessons,c.hours,c.status,c.teacher_id,
+            c.unlimited_lessons,c.valid_months,
             t.name AS teacher_name,
             (SELECT COUNT(*) FROM lessons l WHERE l.course_id=c.id AND l.lesson_status='normal' AND l.slot_date>=CURDATE()) AS open_slots,
             (SELECT COUNT(*) FROM lessons l JOIN lesson_students ls ON ls.lesson_id=l.id WHERE l.course_id=c.id AND l.slot_date>=CURDATE()) AS upcoming
@@ -1805,7 +1812,7 @@ api.get('/api/app/teacher/courses', authenticate, requireRole('teacher', 'admin'
      WHERE c.teacher_id=? ${onlyPublished ? 'AND c.status=1' : ''} ORDER BY c.sort,c.id`,
     [tid]
   );
-  res.json(rows);
+  res.json(withCourseType(rows));
 });
 
 api.get('/api/app/teacher/slots', authenticate, requireRole('teacher', 'admin'), teacherWriteOnly, async (req, res) => {
@@ -2531,7 +2538,7 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
      WHERE c.status=1 ORDER BY c.sort,c.id`,
     [req.user.memberId, req.user.memberId]
   );
-  res.json(rows.map((r) => {
+  res.json(withCourseType(rows.map((r) => {
     const s = r.enroll_status == null ? -1 : r.enroll_status;
     return {
       ...r,
@@ -2541,7 +2548,7 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
       enrollText: s === -1 ? '未报名' : (ENROLL_STATUS[s] || '未知'),
       canEnroll: s === -1 || s === ENROLL_REJECTED || s === ENROLL_CANCELED,
     };
-  }));
+  })));
 });
 
 // ---------- 小程序学员：我的报名 ----------
