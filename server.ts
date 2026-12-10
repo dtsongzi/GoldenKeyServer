@@ -6,7 +6,8 @@ import { mountLessons, setLessonStudents } from './lessons.js';
 import { subscribeTemplateList, REQUIRED_TEMPLATE_KEYS, grantQuota, loadTemplateConfig, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
-import { mountSemesters, ensureCourseHours, defaultValidUntil, rollbackLessonHoursBatch } from './semesters.js';
+import { mountSemesters, ensureCourseHours, rollbackLessonHoursBatch } from './semesters.js';
+import { courseHoursView, courseHoursViewMany } from './course-hours-view.js';
 import { ensureErrorLogsTable, recordError, mountErrorLogs } from './error-logs.js';
 import { ensureOpsTables, cleanupOpsTables, recordApiRequest, mountOps, recordAudit } from './ops.js';
 import { mountPush } from './push.js';
@@ -433,18 +434,14 @@ async function bookingQuotaError(memberId, courseId, lessonIds, conn: any = null
     [memberId, memberId, courseId]
   );
   if (!rows.length) return '课程不存在';
-  const s = rows[0];
+  // 与展示页同一视图函数：课程类型、总课次、有效期的判定口径完全一致。
+  const s = courseHoursView(rows[0]);
   // 限课时不限课次：只看有效期；限课次不限课时：只看课次，不再检查有效期。
-  // 台账 unlimited_lessons 是报名快照，课程类型可能改过，优先用课程表当前值。
-  const unlimited = Number(s.course_unlimited ?? s.unlimited_lessons ?? 0) === 1;
-  if (unlimited) {
-    const validUntil = s.valid_until || defaultValidUntil(s.approved_at, s.valid_months);
-    if (validUntil && String(validUntil) < todayStr()) return '课程有效期已结束，不能继续预约';
+  if (s.course_type === 'time') {
+    if (s.valid_until && String(s.valid_until) < todayStr()) return '课程有效期已结束，不能继续预约';
     return null;
   }
-  // 台账 total_lessons 为 0 表示报名时按旧类型写入、未初始化，需用课程当前默认课次兜底
-  const ledgerTotal = Number(s.total_lessons || 0);
-  const total = ledgerTotal > 0 ? ledgerTotal : Number(s.course_total || 0);
+  const total = Number(s.total_lessons || 0);
   const used = Number(s.used_lessons || 0);
   const ids = [...new Set((lessonIds || []).map(Number).filter(Boolean))];
   const [active] = await run(
@@ -580,17 +577,15 @@ async function courseDetail(courseId, user) {
   if (!course) return null;
   if (user.role === 'teacher' && course.teacher_id !== user.teacherId) return { forbidden: true };
   // 在读学员以「报名通过」为准，对外口径统一为课次数；hours 仅保留给教师总体时长统计。
+  // 取数字段与计算口径统一到 course-hours-view：课程管理 / 学生管理 / 学员端共用同一实现。
+  // approved_at 与学生管理一致取 MAX(reviewed_at)，避免重复报名时两页默认有效期不同。
   const students = await q(
     `SELECT m.id, m.name, m.phone, e.id AS enrollment_id,
-            CASE WHEN COALESCE(sh.total_lessons,0)>0 THEN sh.total_lessons ELSE c.total_lessons END AS total_lessons,
-            COALESCE(sh.used_lessons, 0) AS used_lessons,
-            sh.valid_until, e.reviewed_at AS approved_at, c.valid_months,
-            c.unlimited_lessons AS course_unlimited,
-            COALESCE(c.unlimited_lessons,0) AS unlimited_lessons,
-            CASE WHEN COALESCE(c.unlimited_lessons,0)=1 THEN -1
-                 ELSE GREATEST(CASE WHEN COALESCE(sh.total_lessons,0)>0 THEN sh.total_lessons ELSE c.total_lessons END-COALESCE(sh.used_lessons, 0), 0) END AS remaining_lessons,
-            COALESCE(sh.total_hours, c.hours, 0) AS total_hours,
-            COALESCE(sh.used_hours, 0) AS used_hours,
+            sh.total_lessons, sh.used_lessons, sh.valid_until,
+            sh.total_hours, sh.used_hours,
+            c.unlimited_lessons AS course_unlimited, c.valid_months, c.total_lessons AS course_total,
+            (SELECT MAX(e2.reviewed_at) FROM enrollments e2
+              WHERE e2.member_id=m.id AND e2.course_id=c.id AND e2.status=1) AS approved_at,
             (SELECT COUNT(*) FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
              WHERE ls.member_id=m.id AND l.course_id=e.course_id) AS bookings
      FROM enrollments e
@@ -601,12 +596,7 @@ async function courseDetail(courseId, user) {
      ORDER BY m.name, m.phone`,
     [courseId]
   );
-  // 教师未手动设置截止日期时，按报名通过日 +1 天 + 课程有效期月数自动兜底，与学生管理口径一致。
-  const view = students.map((s) => ({
-    ...s,
-    course_type: courseTypeOf(s),
-    valid_until: s.valid_until || defaultValidUntil(s.approved_at, s.valid_months),
-  }));
+  const view = courseHoursViewMany(students);
   // 课次分布已统一到「上课记录」页：由 records 接口按同一筛选条件生成
   return { course: withCourseType(course), students: view };
 }
@@ -2525,12 +2515,11 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
             COALESCE(os.open_slots,0) AS open_slots,
             e.status AS enroll_status, e.id AS enrollment_id, e.review_note,
             sh.total_lessons, sh.used_lessons, sh.valid_until,
-            c.valid_months, e.reviewed_at AS approved_at,
+            c.valid_months, c.total_lessons AS course_total,
+            (SELECT MAX(e2.reviewed_at) FROM enrollments e2
+              WHERE e2.member_id=? AND e2.course_id=c.id AND e2.status=1) AS approved_at,
             c.unlimited_lessons AS course_unlimited,
-            CASE WHEN COALESCE(c.unlimited_lessons,0)=1 THEN -1
-                 ELSE GREATEST(CASE WHEN COALESCE(sh.total_lessons,0)>0 THEN sh.total_lessons ELSE c.total_lessons END-COALESCE(sh.used_lessons,0),0) END AS remaining_lessons,
-            sh.total_hours, sh.used_hours,
-            ROUND(GREATEST(COALESCE(sh.total_hours,0)-COALESCE(sh.used_hours,0),0),2) AS remaining_hours
+            sh.total_hours, sh.used_hours
      FROM courses c LEFT JOIN teachers t ON t.id=c.teacher_id
      LEFT JOIN (
        SELECT course_id, COUNT(*) AS open_slots
@@ -2541,19 +2530,18 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
      LEFT JOIN enrollments e ON e.course_id=c.id AND e.member_id=?
      LEFT JOIN student_course_hours sh ON sh.course_id=c.id AND sh.member_id=?
      WHERE c.status=1 ORDER BY c.sort,c.id`,
-    [req.user.memberId, req.user.memberId]
+    [req.user.memberId, req.user.memberId, req.user.memberId]
   );
-  res.json(withCourseType(rows.map((r) => {
+  res.json(courseHoursViewMany(rows).map((r: any) => {
     const s = r.enroll_status == null ? -1 : r.enroll_status;
     return {
       ...r,
-      valid_until: r.valid_until || defaultValidUntil(r.approved_at, r.valid_months),
       enrollStatus: s,
       enrolled: s === ENROLL_APPROVED,
       enrollText: s === -1 ? '未报名' : (ENROLL_STATUS[s] || '未知'),
       canEnroll: s === -1 || s === ENROLL_REJECTED || s === ENROLL_CANCELED,
     };
-  })));
+  }));
 });
 
 // ---------- 小程序学员：我的报名 ----------
