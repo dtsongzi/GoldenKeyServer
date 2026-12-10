@@ -37,6 +37,12 @@ jobs:
           pm2 logs goldenkey-server --lines 500 --nostream 2>/dev/null | grep -iE '\[subscribe\] (fail|send failed|send exception)|errCode|invalid|template' | tail -15 | tr '\n' ' ' || true
           echo "=== recent push_send audits ==="
           mysql_run -e "SELECT created_at, details FROM admin_audit_logs WHERE action='push_send' ORDER BY created_at DESC LIMIT 5;" || true
-          echo "=== pm2 subscribe errors ==="
-          pm2 logs goldenkey-server --lines 300 --nostream 2>/dev/null | grep -iE '\[subscribe\]|send failed|send exception' | tail -20 || true
+          echo "=== member4 openid present ==="
+          mysql_run -N -e "SELECT id, IF(openid IS NOT NULL AND openid<>'','YES','NO') FROM members WHERE id=4;" || true
+          echo "=== access token check ==="
+          APPID="$(val WX_APPID)"; SECRET="$(val WX_SECRET)"
+          TOKEN_JSON="$(curl -sS --max-time 15 "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${APPID}&secret=${SECRET}")"
+          echo "$TOKEN_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print('token_ok=', bool(d.get('access_token')), 'errcode=', d.get('errcode'), 'errmsg=', d.get('errmsg'))" || echo "token parse failed"
+          echo "=== subscribe fail lines only ==="
+          pm2 logs goldenkey-server --lines 500 --nostream 2>/dev/null | grep -F '[subscribe]' | grep -v '/api/' | tail -20 || true
           REMOTE
