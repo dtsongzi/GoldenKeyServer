@@ -14,30 +14,25 @@ jobs:
       - uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.ECS_SSH_KEY }}
-      - name: Read-only query on ECS (single annotation)
+      - name: Real WeChat API call with two payloads
         run: |
-          OUT="$(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
+          ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
             -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-            root@120.26.178.202 'bash -s' <<'REMOTE'
+            root@120.26.178.202 'bash -s' <<'REMOTE' | sed -E 's/^/::notice title=DIAG::/'
           ENV_FILE=/opt/GoldenKeyServer/.env
           val() { grep "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
           DB_HOST="$(val MYSQL_HOST)"; DB_PORT="$(val MYSQL_PORT)"
           DB_USER="$(val MYSQL_USER)"; DB_PASS="$(val MYSQL_PASSWORD)"; DB_NAME="$(val MYSQL_DATABASE)"
-          mysql_run() {
-            MYSQL_PWD="$DB_PASS" mysql --no-defaults --protocol=TCP \
-              -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" \
-              -u "$DB_USER" "$DB_NAME" "$@"
-          }
-          STATE="$(val WX_MINIPROGRAM_STATE 2>/dev/null || true)"
-          [ -z "$STATE" ] && STATE="$(grep '^WX_MINIPROGRAM_STATE=' "$ENV_FILE" | tail -1 | cut -d= -f2-)"
-          echo "STATE=[${STATE:-EMPTY->formal}]"
           APPID="$(val WX_APPID)"; SECRET="$(val WX_SECRET)"
-          TOKEN_JSON="$(curl -s --max-time 15 "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${APPID}&secret=${SECRET}" 2>/dev/null || echo '{}')"
-          echo "$TOKEN_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print('TOKEN', 'ok' if d.get('access_token') else 'FAIL', d.get('errcode'), d.get('errmsg'))" 2>/dev/null || echo "TOKEN parse_fail"
-          mysql_run -N -e "SELECT CONCAT('QUOTA ',GROUP_CONCAT(CONCAT(m.id,'/',q.template_key,'/',q.lesson_id,'=',q.quota) SEPARATOR ' ')) FROM subscribe_quota q JOIN members m ON m.id=q.member_id WHERE m.openid IS NOT NULL AND m.openid<>'' AND q.quota>0;" 2>/dev/null || echo "QUOTA query_fail"
-          mysql_run -N -e "SELECT CONCAT('OPENID ',GROUP_CONCAT(CONCAT(m.id,':',IF(m.openid IS NOT NULL AND m.openid<>'','Y','N')) SEPARATOR ' ')) FROM members m WHERE m.id IN (4,1,15,16,17,18,19);" 2>/dev/null || echo "OPENID query_fail"
-          echo "---LOG---"
-          pm2 logs goldenkey-server --lines 2000 --nostream 2>/dev/null | grep -F 'subscribe' | grep -v '/api/' | tail -6
+          TMPL="$(val WX_TMPL_CHECKIN)"
+          STATE="$(grep '^WX_MINIPROGRAM_STATE=' "$ENV_FILE" | tail -1 | cut -d= -f2-)"
+          echo "STATE=[${STATE:-EMPTY->formal}] APPID_SET=$([ -n "$APPID" ] && echo Y || echo N) TMPL_SET=$([ -n "$TMPL" ] && echo Y || echo N)"
+          TOKEN="$(curl -sS --max-time 15 "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${APPID}&secret=${SECRET}" | python3 -c "import sys,json;print(json.load(sys.stdin).get('access_token',''))" 2>/dev/null)"
+          echo "TOKEN=$([ -n "$TOKEN" ] && echo OK || echo FAIL)"
+          OPENID="$(MYSQL_PWD="$DB_PASS" mysql --no-defaults --protocol=TCP -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" -u "$DB_USER" "$DB_NAME" -N -e "SELECT openid FROM members WHERE id=1;" 2>/dev/null)"
+          echo "OPENID=$([ -n "$OPENID" ] && echo OK || echo FAIL)"
+          # Payload A: 用户在推送页实际填写的中文时间
+          echo "--- PAYLOAD A (chinese time) ---"
+          curl -sS --max-time 15 -X POST "https://api.weixin.qq.com/cgi-bin/message/subscribe/send?access_token=${TOKEN}" -H 'Content-Type: application/json' -d "{\"touser\":\"${OPENID}\",\"template_id\":\"${TMPL}\",\"miniprogram_state\":\"formal\",\"page\":\"pages/messages/messages\",\"data\":{\"thing21\":{\"value\":\"测试课\"},\"time19\":{\"value\":\"测试时间休息下\"},\"thing20\":{\"value\":\"地点\"},\"thing22\":{\"value\":\"老师\"},\"thing4\":{\"value\":\"备注\"}}}" | head -c 500
+          echo ""
           REMOTE
-          )"
-          echo "::notice title=DIAG::$OUT"
