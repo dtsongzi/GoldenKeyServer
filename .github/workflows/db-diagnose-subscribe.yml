@@ -1,0 +1,40 @@
+name: Diagnose Subscribe Sending (temporary read-only)
+
+on:
+  push:
+    paths:
+      - '.github/workflows/db-diagnose-subscribe.yml'
+  workflow_dispatch:
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.ECS_SSH_KEY }}
+      - name: Read-only query on ECS
+        run: |
+          ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
+            -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+            root@120.26.178.202 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          ENV_FILE=/opt/GoldenKeyServer/.env
+          val() { grep "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
+          DB_HOST="$(val MYSQL_HOST)"; DB_PORT="$(val MYSQL_PORT)"
+          DB_USER="$(val MYSQL_USER)"; DB_PASS="$(val MYSQL_PASSWORD)"; DB_NAME="$(val MYSQL_DATABASE)"
+          mysql_run() {
+            MYSQL_PWD="$DB_PASS" mysql --no-defaults --protocol=TCP \
+              -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" \
+              -u "$DB_USER" "$DB_NAME" "$@"
+          }
+          echo "=== WX env keys (values masked) ==="
+          grep -E '^WX_' "$ENV_FILE" | sed 's/=.*/=<set>/' || true
+          echo "=== notification_templates ==="
+          mysql_run -e "SELECT template_key, template_id, field_map FROM notification_templates ORDER BY template_key;" || true
+          echo "=== subscribe quotas (openid members only) ==="
+          mysql_run -e "SELECT m.id, m.name, q.template_key, q.lesson_id, SUM(q.quota) AS quota FROM members m LEFT JOIN subscribe_quota q ON q.member_id=m.id AND q.quota>0 WHERE m.openid IS NOT NULL AND m.openid<>'' GROUP BY m.id, q.template_key, q.lesson_id ORDER BY m.id, q.template_key;" || true
+          echo "=== recent push_send audits ==="
+          mysql_run -e "SELECT created_at, details FROM admin_audit_logs WHERE action='push_send' ORDER BY created_at DESC LIMIT 5;" || true
+          REMOTE
