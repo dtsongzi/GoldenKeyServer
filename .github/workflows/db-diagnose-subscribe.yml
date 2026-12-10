@@ -29,12 +29,14 @@ jobs:
               -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" \
               -u "$DB_USER" "$DB_NAME" "$@"
           }
-          echo "=== WX env keys (values masked) ==="
-          grep -E '^WX_' "$ENV_FILE" | sed 's/=.*/=<set>/' || true
+          echo "=== WX_MINIPROGRAM_STATE ==="
+          echo "WX_MINIPROGRAM_STATE=$(val WX_MINIPROGRAM_STATE)"
+          echo "=== counts ==="
+          mysql_run -e "SELECT (SELECT COUNT(*) FROM notification_templates) AS tmpl_rows, (SELECT COUNT(*) FROM subscribe_quota) AS quota_rows, (SELECT COUNT(*) FROM subscribe_quota WHERE quota>0) AS quota_positive, (SELECT COUNT(*) FROM members WHERE openid IS NOT NULL AND openid<>'') AS openid_members, (SELECT COUNT(*) FROM members) AS members;" || true
           echo "=== notification_templates ==="
           mysql_run -e "SELECT template_key, template_id, field_map FROM notification_templates ORDER BY template_key;" || true
-          echo "=== subscribe quotas (openid members only) ==="
-          mysql_run -e "SELECT m.id, m.name, q.template_key, q.lesson_id, SUM(q.quota) AS quota FROM members m LEFT JOIN subscribe_quota q ON q.member_id=m.id AND q.quota>0 WHERE m.openid IS NOT NULL AND m.openid<>'' GROUP BY m.id, q.template_key, q.lesson_id ORDER BY m.id, q.template_key;" || true
+          echo "=== subscribe quotas (all rows) ==="
+          mysql_run -e "SELECT member_id, lesson_id, template_key, quota FROM subscribe_quota ORDER BY member_id, template_key;" || true
           echo "=== recent push_send audits ==="
           mysql_run -e "SELECT created_at, details FROM admin_audit_logs WHERE action='push_send' ORDER BY created_at DESC LIMIT 5;" || true
           echo "=== pm2 subscribe errors ==="
