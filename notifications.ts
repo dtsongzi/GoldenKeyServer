@@ -226,7 +226,13 @@ export function templateFieldMap(key) {
   return { ...(fieldMapping()[key] || {}) };
 }
 
-// 学生授权后记账：一次授权只够发一条。
+// 微信一次性订阅的真实规则：一个模板 ID 授权一次 = 1 条下发额度，发一条扣一条。
+// 本项目三类提醒（前一天 22:00 / 当天 07:00 / 打卡）共用同一个「日程提醒」模板 ID，
+// 因此额度必须按学员「共享」记账，不能再给每个 template_key 各加一条（那只是本地账面假象，
+// 微信侧第二条起会回 43101）。统一写到 template_key='shared'，按 lesson_id 区分通用/专属。
+const SHARED_QUOTA_KEY = 'shared';
+
+// 学生授权后记账：一次授权 = 总额度 +1。
 // lessonIds 非空 → 记到具体课次；为空 → 记通用额度（lesson_id=0），覆盖该学员后续所有课次。
 // 发送时优先扣课次专属额度，没有再扣通用额度；notification_log 仍保证每节课每种提醒只发一次。
 export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
@@ -234,22 +240,18 @@ export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
   const ids = [...new Set((Array.isArray(acceptedTemplateIds) ? acceptedTemplateIds : []).map(String).filter(Boolean))];
   const lessons = [...new Set((Array.isArray(lessonIds) ? lessonIds : []).map(Number).filter(Boolean))];
   if (!memberId || !ids.length) return { granted: 0 };
-  // 一个模板 ID 可对应多个 key（当天 07:00 / 前一天 22:00 共用日程提醒模板），用 Map 收集全部，避免后者覆盖前者。
-  // 用齐全映射（配置缺失时补兜底 ID），保证学生授权兜底模板时也能正确记账。
-  const byTemplate = new Map();
+  // 授权回来的模板 ID 只要命中当前生效的任一模板（含兜底）就算有效。
+  // 三类提醒共用同一 ID，命中任意一个即代表微信给了 1 条额度，只加 1 次。
   const effectiveIds = templateIds();
+  const valid = new Set<string>();
   for (const key of TEMPLATE_KEYS) {
     const id = effectiveIds[key] || FALLBACK_TEMPLATE_ID[key];
-    if (!id) continue;
-    if (!byTemplate.has(id)) byTemplate.set(id, []);
-    byTemplate.get(id).push(key);
+    if (id) valid.add(normalizeTemplateId(id));
   }
-  const keys = [...new Set(ids.flatMap((id) => byTemplate.get(id) || []).filter((k) => TEMPLATE_KEYS.includes(k)))];
-  if (!keys.length) return { granted: 0 };
+  const accepted = ids.some((id) => valid.has(normalizeTemplateId(id)));
+  if (!accepted) return { granted: 0 };
   const targets = lessons.length ? lessons : [0];
-  const rows: any[] = [];
-  // 每行必须与下面的列清单一一对应：member_id, lesson_id, template_key, quota。
-  for (const lessonId of targets) for (const key of keys) rows.push([memberId, lessonId, key, 1]);
+  const rows: any[] = targets.map((lessonId) => [memberId, lessonId, SHARED_QUOTA_KEY, 1]);
   await pool.query(
     `INSERT INTO subscribe_quota (member_id,lesson_id,template_key,quota) VALUES ?
      ON DUPLICATE KEY UPDATE quota = LEAST(quota + 1, 20)`,
@@ -258,23 +260,27 @@ export async function grantQuota(memberId, lessonIds, acceptedTemplateIds) {
   return { granted: rows.length };
 }
 
-async function hasQuota(memberId, lessonId, key) {
+export function sharedQuotaKey() { return SHARED_QUOTA_KEY; }
+
+// 共享额度：不再按 template_key 区分，课次专属优先、其次通用；兼容历史遗留的 3 个 key 行。
+async function hasQuota(memberId, lessonId) {
   const [rows] = await pool.query(
-    'SELECT quota FROM subscribe_quota WHERE member_id=? AND template_key=? AND quota > 0 AND lesson_id IN (?, 0) LIMIT 1',
-    [memberId, key, lessonId]
+    'SELECT 1 FROM subscribe_quota WHERE member_id=? AND quota > 0 AND lesson_id IN (?, 0) LIMIT 1',
+    [memberId, lessonId]
   );
   return rows.length > 0;
 }
 
-async function consumeQuota(memberId, lessonId, key) {
+// 扣减共享额度：先扣课次专属，再扣通用。历史遗留的 3 个 key 行同样参与，避免老数据作废。
+async function consumeQuota(memberId, lessonId) {
   let [r] = await pool.query(
-    'UPDATE subscribe_quota SET quota = quota - 1 WHERE member_id=? AND lesson_id=? AND template_key=? AND quota > 0',
-    [memberId, lessonId, key]
+    'UPDATE subscribe_quota SET quota = quota - 1 WHERE member_id=? AND lesson_id=? AND quota > 0 LIMIT 1',
+    [memberId, lessonId]
   );
   if (r.affectedRows > 0) return true;
   [r] = await pool.query(
-    'UPDATE subscribe_quota SET quota = quota - 1 WHERE member_id=? AND lesson_id=0 AND template_key=? AND quota > 0',
-    [memberId, key]
+    'UPDATE subscribe_quota SET quota = quota - 1 WHERE member_id=? AND lesson_id=0 AND quota > 0 LIMIT 1',
+    [memberId]
   );
   return r.affectedRows > 0;
 }
@@ -356,7 +362,7 @@ export async function sendSubscribe(memberId, lessonId, key, ctx, options?: { co
     // lessonId=0 表示管理后台主动推送，只消费通用额度；课次提醒仍传具体 lessonId。
     if (!templateId) return fail('微信模板未配置');
     if (!memberId || lessonId === undefined || lessonId === null) return fail('发送参数不完整');
-    if (!(await hasQuota(memberId, lessonId, key))) return fail('未订阅或无可用额度');
+    if (!(await hasQuota(memberId, lessonId))) return fail('未订阅或无可用额度');
     const [members] = await pool.query('SELECT openid FROM members WHERE id=? AND status=1', [memberId]);
     if (!members.length || !members[0].openid) return fail('学员未绑定微信');
     const token = await getAccessToken();
@@ -388,7 +394,7 @@ export async function sendSubscribe(memberId, lessonId, key, ctx, options?: { co
       return fail(`微信拒绝(${result?.errcode})：${result?.errmsg || '参数错误'}`);
     }
     // 发送成功才扣额度，避免模板字段不匹配等失败白白浪费学生授权
-    await consumeQuota(memberId, lessonId, key);
+    await consumeQuota(memberId, lessonId);
     return done();
   } catch (e) {
     console.error('[subscribe] send exception', { key, memberId, lessonId, error: e && e.message });

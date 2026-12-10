@@ -3,7 +3,7 @@ import cors from 'cors';
 import crypto from 'crypto';
 import pool, { ensureSchema } from './db.js';
 import { mountLessons, setLessonStudents } from './lessons.js';
-import { subscribeTemplateList, REQUIRED_TEMPLATE_KEYS, grantQuota, loadTemplateConfig, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
+import { subscribeTemplateList, REQUIRED_TEMPLATE_KEYS, grantQuota, sharedQuotaKey, loadTemplateConfig, startReminderScheduler, writeMessage, sendSubscribe } from './notifications.js';
 import { mountAdminTeachers } from './admin-teachers.js';
 import { mountCheckins } from './checkins.js';
 import { mountSemesters, ensureCourseHours, rollbackLessonHoursBatch } from './semesters.js';
@@ -1765,27 +1765,24 @@ api.get('/api/app/records', authenticate, requireRole('student'), async (req, re
 api.get('/api/app/subscribe/templates', authenticate, requireRole('student'), (req, res) => {
   res.json(subscribeTemplateList());
 });
-// 学员订阅状态：必须是「全部必备模板都有可用额度」才算订阅齐全。
-// 只授权其中一类（如仅考勤、未课前提醒）会导致另一类消息无额度发不出去，此时返回 false 继续引导补齐。
+// 学员订阅状态：三类提醒共用同一模板 ID，额度是「共享池」——一次授权 +1 条、发一条 -1 条。
 // 报名/预约页进入时预取缓存，点击时在手势内同步判断是否要引导订阅。
 api.get('/api/app/subscribe/status', authenticate, requireRole('student'), async (req, res) => {
-  // 按 template_key 汇总真实可用额度（通用额度 lesson_id=0 与课次专属额度都算）。
-  // 原来的 GROUP BY 只取键、不 SUM，导致「有一条额度记录」就被当成订阅齐全，
-  // 额度实际已用完时仍返回 subscribed=true，前端据此显示成功 —— 必须改为统计条数。
+  // 汇总该学员全部可用额度（通用 lesson_id=0 + 课次专属，历史遗留 template_key 也算）。
   const [rows] = await pool.query(
-    'SELECT template_key, SUM(quota) AS quota FROM subscribe_quota WHERE member_id=? AND quota>0 GROUP BY template_key',
+    'SELECT SUM(quota) AS quota FROM subscribe_quota WHERE member_id=? AND quota>0',
     [req.user.memberId]
   );
-  const quotaByKey = {};
-  for (const r of rows || []) quotaByKey[r.template_key] = Number(r.quota) || 0;
-  const missing = REQUIRED_TEMPLATE_KEYS.filter((k) => !(quotaByKey[k] > 0));
-  // 每节课会各发一条 checkin / remind_time_one / remind_time_two，
-  // 可取的最小轮数受额度最少的一类限制，作为「还能覆盖多少节课」的口径返回前端展示。
-  const perLesson = REQUIRED_TEMPLATE_KEYS.length
-    ? Math.min(...REQUIRED_TEMPLATE_KEYS.map((k) => quotaByKey[k] || 0))
-    : 0;
-  const totalQuota = Object.keys(quotaByKey).reduce((a, k) => a + (quotaByKey[k] || 0), 0);
-  res.json({ subscribed: missing.length === 0, missing, quotaByKey, perLesson, totalQuota });
+  const totalQuota = Number(rows?.[0]?.quota) || 0;
+  // 每节课会发 3 条（前一天 22:00 / 当天 07:00 / 打卡），共享池里 3 条额度覆盖 1 节课。
+  const perLesson = Math.floor(totalQuota / Math.max(1, REQUIRED_TEMPLATE_KEYS.length));
+  // quotaByKey 保留字段兼容旧调用方：共享池口径下只回一个总键。
+  const quotaByKey = { [sharedQuotaKey()]: totalQuota };
+  res.json({
+    subscribed: totalQuota > 0,
+    missing: totalQuota > 0 ? [] : REQUIRED_TEMPLATE_KEYS,
+    quotaByKey, perLesson, totalQuota,
+  });
 });
 api.post('/api/app/subscribe/grant', authenticate, requireRole('student'), async (req, res) => {
   const lessonIds = Array.isArray(req.body?.lessonIds) ? req.body.lessonIds : [];

@@ -1,0 +1,104 @@
+name: GoldenKey DB Migration - subscribe shared quota
+
+# 一次性迁移：把订阅额度从「按三个 template_key 各记一条」折叠为「共享池 shared 一条」。
+# 背景：三类提醒（打卡 / 前一天22点 / 当天07点）共用同一个微信「日程提醒」模板 ID，
+# 微信一次性订阅的真实规则是「授权 1 次 = 1 条额度、发 1 条扣 1 条」。旧逻辑给每个 key
+# 各加一条，账面上虚高 3 倍，导致第 2 条起微信回 43101。新代码已改为共享池口径。
+#
+# 触发：手动（workflow_dispatch）。建议先在管理后台「运维监控」做一次新备份再运行。
+# 前置：服务器上必须存在至少一个 gzip 校验通过的备份，否则拒绝执行。
+# 折叠规则：每个 (member_id, lesson_id) 取三个老 key 的 MAX(quota) 写入 shared（与实际
+# 授权次数最接近的保守值）；随后删除三个老 key 行。全程幂等，可安全重跑。
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: goldenkey-db-migrate-quota
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Preflight secrets
+        env:
+          SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          R_HOST: ${{ secrets.ECS_HOST }}
+          R_USER: ${{ secrets.ECS_USER }}
+        run: |
+          set -e
+          missing=""
+          [ -n "$SSH_KEY" ] || missing="$missing ECS_SSH_KEY"
+          [ -n "$R_HOST" ] || missing="$missing ECS_HOST"
+          [ -n "$R_USER" ] || missing="$missing ECS_USER"
+          [ -z "$missing" ] || { echo "::error::缺少 secrets:$missing"; exit 1; }
+          echo "迁移前置检查通过"
+
+      - name: Fold legacy quota rows on ECS
+        env:
+          SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          R_HOST: ${{ secrets.ECS_HOST }}
+          R_USER: ${{ secrets.ECS_USER }}
+          R_PORT: ${{ secrets.ECS_PORT }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SSH_KEY" > /tmp/migrate_key
+          chmod 600 /tmp/migrate_key
+          timeout 300s ssh \
+            -i /tmp/migrate_key \
+            -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
+            -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+            -p "${R_PORT:-22}" "${R_USER}@${R_HOST}" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
+          command -v mysql >/dev/null 2>&1 || { echo "::error::服务器缺少 mysql 客户端"; exit 1; }
+
+          ENV_FILE=/opt/GoldenKeyServer/.env
+          [ -r "$ENV_FILE" ] || { echo "::error::读不到 $ENV_FILE"; exit 1; }
+          val() { grep "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
+          DB_HOST="$(val MYSQL_HOST)"; DB_PORT="$(val MYSQL_PORT)"
+          DB_USER="$(val MYSQL_USER)"; DB_PASS="$(val MYSQL_PASSWORD)"; DB_NAME="$(val MYSQL_DATABASE)"
+          [ -n "$DB_PASS" ] || { echo "::error::数据库口令为空，拒绝执行"; exit 1; }
+
+          BACKUP="$(ls -1t /var/backups/goldenkey/*.sql.gz 2>/dev/null | head -1)"
+          [ -n "$BACKUP" ] && [ -s "$BACKUP" ] || { echo "::error::找不到迁移前备份，请先在管理后台备份，拒绝执行"; exit 1; }
+          gzip -t "$BACKUP" || { echo "::error::备份完整性校验失败，拒绝执行"; exit 1; }
+          echo "备份已确认：$(du -h "$BACKUP" | cut -f1) $BACKUP"
+
+          mysql_run() {
+            MYSQL_PWD="$DB_PASS" mysql --no-defaults --protocol=TCP \
+              -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" \
+              -u "$DB_USER" "$DB_NAME" "$@"
+          }
+
+          OLD_KEYS="'checkin','remind_time_one','remind_time_two'"
+          BEFORE="$(mysql_run -N -e "SELECT COUNT(*) FROM subscribe_quota WHERE template_key IN ($OLD_KEYS)")"
+          echo "迁移前老 key 行数：$BEFORE"
+          if [ "$BEFORE" -eq 0 ]; then
+            echo "::notice::老 key 已不存在，幂等跳过"
+            exit 0
+          fi
+
+          echo "=== 折叠老数据到 shared（取 MAX）==="
+          mysql_run -e "
+            INSERT INTO subscribe_quota (member_id, lesson_id, template_key, quota)
+            SELECT member_id, lesson_id, 'shared', MAX(quota)
+              FROM subscribe_quota
+             WHERE template_key IN ($OLD_KEYS) AND quota > 0
+             GROUP BY member_id, lesson_id
+            ON DUPLICATE KEY UPDATE quota = GREATEST(quota, VALUES(quota));
+          "
+
+          echo "=== 删除老 key 行 ==="
+          mysql_run -e "DELETE FROM subscribe_quota WHERE template_key IN ($OLD_KEYS);"
+
+          echo "=== 执行后验证 ==="
+          LEFT="$(mysql_run -N -e "SELECT COUNT(*) FROM subscribe_quota WHERE template_key IN ($OLD_KEYS)")"
+          SHARED="$(mysql_run -N -e "SELECT COALESCE(SUM(quota),0) FROM subscribe_quota WHERE template_key='shared' AND quota>0")"
+          if [ "$LEFT" -ne 0 ]; then
+            echo "::error::老 key 仍有 $LEFT 行残留"
+            exit 1
+          fi
+          echo "::notice::迁移完成：老 key 0 行，shared 共享额度合计 $SHARED 条"
+          REMOTE
