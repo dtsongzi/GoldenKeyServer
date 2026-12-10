@@ -14,11 +14,11 @@ jobs:
       - uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.ECS_SSH_KEY }}
-      - name: Read-only query on ECS (emitted as annotations)
+      - name: Read-only query on ECS (single annotation)
         run: |
-          ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
+          OUT="$(ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
             -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-            root@120.26.178.202 'bash -s' <<'REMOTE' | sed -E 's/^/::notice title=DIAG::/'
+            root@120.26.178.202 'bash -s' <<'REMOTE'
           set -euo pipefail
           ENV_FILE=/opt/GoldenKeyServer/.env
           val() { grep "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
@@ -29,20 +29,14 @@ jobs:
               -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" \
               -u "$DB_USER" "$DB_NAME" "$@"
           }
-          echo "=== COMPACT DIAG ==="
           STATE="$(val WX_MINIPROGRAM_STATE)"; echo "state=[${STATE:-EMPTY->formal}]"
-          FIELDS="$(val WX_TMPL_FIELDS)"; echo "fields=${FIELDS:-EMPTY}"
-          mysql_run -N -e "SELECT CONCAT('quota:',GROUP_CONCAT(CONCAT(m.id,'/',q.template_key,'/',q.lesson_id,'=',q.quota) SEPARATOR ' ')) FROM subscribe_quota q JOIN members m ON m.id=q.member_id WHERE m.openid IS NOT NULL AND m.openid<>'' AND q.quota>0;" || true
-          echo "--- pm2 errors ---"
-          pm2 logs goldenkey-server --lines 500 --nostream 2>/dev/null | grep -iE '\[subscribe\] (fail|send failed|send exception)|errCode|invalid|template' | tail -15 | tr '\n' ' ' || true
-          echo "=== recent push_send audits ==="
-          mysql_run -e "SELECT created_at, details FROM admin_audit_logs WHERE action='push_send' ORDER BY created_at DESC LIMIT 5;" || true
-          echo "=== member4 openid present ==="
-          mysql_run -N -e "SELECT id, IF(openid IS NOT NULL AND openid<>'','YES','NO') FROM members WHERE id=4;" || true
-          echo "=== access token check ==="
           APPID="$(val WX_APPID)"; SECRET="$(val WX_SECRET)"
           TOKEN_JSON="$(curl -sS --max-time 15 "https://api.weixin.qq.com/cgi-bin/token?grant_type=client_credential&appid=${APPID}&secret=${SECRET}")"
-          echo "$TOKEN_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print('token_ok=', bool(d.get('access_token')), 'errcode=', d.get('errcode'), 'errmsg=', d.get('errmsg'))" || echo "token parse failed"
-          echo "=== subscribe fail lines only ==="
-          pm2 logs goldenkey-server --lines 500 --nostream 2>/dev/null | grep -F '[subscribe]' | grep -v '/api/' | tail -20 || true
+          echo "$TOKEN_JSON" | python3 -c "import sys,json; d=json.load(sys.stdin); print('TOKEN ok=',bool(d.get('access_token')),'errcode=',d.get('errcode'),'errmsg=',d.get('errmsg'))" || echo "TOKEN parse failed"
+          mysql_run -N -e "SELECT CONCAT('QUOTAS ',GROUP_CONCAT(CONCAT(m.id,'/',q.template_key,'/',q.lesson_id,'=',q.quota) SEPARATOR ' ')) FROM subscribe_quota q JOIN members m ON m.id=q.member_id WHERE m.openid IS NOT NULL AND m.openid<>'' AND q.quota>0;"
+          mysql_run -N -e "SELECT CONCAT('OPENIDS ',GROUP_CONCAT(CONCAT(m.id,':',IF(m.openid IS NOT NULL AND m.openid<>'','Y','N')) SEPARATOR ' ')) FROM members m WHERE m.id IN (4,1,15,16,17,18,19);"
+          echo '---SENDLOG---'
+          pm2 logs goldenkey-server --lines 1000 --nostream 2>/dev/null | grep -F '[subscribe]' | grep -v '/api/' | tail -8
           REMOTE
+          )"
+          echo "::notice title=DIAG::$OUT"
