@@ -56,18 +56,17 @@ export async function resolveSemesterSlot(slotDate, givenId) {
 export async function ensureCourseHours(memberId, courseId, reviewedAt?: any) {
   if (!memberId || !courseId) return;
   const [c] = await pool.query(
-    'SELECT hours,total_lessons,unlimited_lessons,valid_months FROM courses WHERE id=?', [courseId]
+    'SELECT hours,total_lessons,valid_months FROM courses WHERE id=?', [courseId]
   );
   const hours = round2(c[0]?.hours || 0);
   const lessons = Number(c[0]?.total_lessons || 0);
   const months = Number(c[0]?.valid_months || 0);
   const validUntil = defaultValidUntil(reviewedAt || dateStr(new Date()), months);
-  // unlimited_lessons 是一次性快照，课程类型改过后必然过期；视图已一律以 courses.unlimited_lessons 为准，
-  // 这里不再写入/刷新该快照，仅初始化时落 0 占位，避免重复报名反复覆盖历史值。
+  // 课程类型只认 courses 表当前值，台账不再保存该快照；已有台账只补 0 / NULL 值，不覆盖手工修正。
   await pool.query(
     `INSERT INTO student_course_hours
-       (member_id,course_id,total_lessons,unlimited_lessons,valid_until,used_lessons,total_hours,used_hours)
-     VALUES (?,?,?,0,?,0,?,0)
+       (member_id,course_id,total_lessons,valid_until,used_lessons,total_hours,used_hours)
+     VALUES (?,?,?,?,0,?,0)
      ON DUPLICATE KEY UPDATE
        total_lessons = CASE WHEN total_lessons=0 THEN VALUES(total_lessons) ELSE total_lessons END,
        valid_until = COALESCE(valid_until, VALUES(valid_until)),
@@ -100,8 +99,8 @@ export async function adjustUsedHoursByLesson(lessonId, direction, conn: any = n
   for (const memberId of members) {
     await run(
       `INSERT INTO student_course_hours
-         (member_id,course_id,total_lessons,unlimited_lessons,valid_until,used_lessons,total_hours,used_hours)
-       VALUES (?,?,0,0,NULL,GREATEST(?,0),0,GREATEST(?,0))
+         (member_id,course_id,total_lessons,valid_until,used_lessons,total_hours,used_hours)
+       VALUES (?,?,0,NULL,GREATEST(?,0),0,GREATEST(?,0))
        ON DUPLICATE KEY UPDATE
          used_lessons = GREATEST(used_lessons + ?, 0),
          used_hours = GREATEST(ROUND(used_hours + ?, 2), 0)`,

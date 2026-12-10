@@ -1,8 +1,7 @@
 // 学生课程课次/时长视图：课程管理与学生管理共用同一套取数字段和计算口径。
 // 设计原则：
 //   1. 课程类型（unlimited_lessons）与时间/课次额度（valid_months/total_lessons）只认 courses 表当前值，
-//      student_course_hours 里的同名列只是报名时快照，改名/改类型后会过期，不作为判断依据；
-//      保留该列只为兼容历史数据与管理员手动修正，不再决定课程类型。
+//      台账已移除同名快照列；total_lessons/valid_until 仍保留管理员手动覆盖值。
 //   2. 台账 total_lessons=0 / valid_until=NULL 表示「未单独设置」，回退到课程当前默认值；
 //      非 0 / 非 NULL 表示管理员手动覆盖，优先采用。
 //   3. 所有接口统一调用本模块的 courseHoursView，避免 SQL 与 JS 各算一套导致两页口径漂移。

@@ -375,7 +375,6 @@ CREATE TABLE IF NOT EXISTS members (
   avatar VARCHAR(512),
   openid VARCHAR(64) COMMENT '微信 openid（快捷登录用）',
   source VARCHAR(16) NOT NULL DEFAULT 'admin' COMMENT 'admin 后台录入 / self 小程序自助注册',
-  balance DECIMAL(10,2) DEFAULT 0 COMMENT '账户余额',
   status TINYINT NOT NULL DEFAULT 1 COMMENT '1正常 0封禁 2已删除',
   remark VARCHAR(255),
   created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -485,7 +484,6 @@ CREATE TABLE IF NOT EXISTS student_course_hours (
   member_id INT NOT NULL COMMENT '学员',
   course_id INT NOT NULL COMMENT '课程',
   total_lessons INT NOT NULL DEFAULT 0 COMMENT '总课次数',
-  unlimited_lessons TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名时由课程配置写入',
   valid_until DATE NULL COMMENT '有效期截止日；NULL=未手动设置，按报名通过日次日+课程有效期月数自动计算',
   used_lessons INT NOT NULL DEFAULT 0 COMMENT '已上课次数',
   total_hours DECIMAL(10,2) NOT NULL DEFAULT 0 COMMENT '总时长（小时，仅教师统计用）',
@@ -633,7 +631,6 @@ SQL
     for spec in \
       "courses|unlimited_lessons|TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名台账不再按课次限制'" \
       "courses|valid_months|INT NOT NULL DEFAULT 0 COMMENT '有效期月数：0不限 3/6/12/24'" \
-      "student_course_hours|unlimited_lessons|TINYINT NOT NULL DEFAULT 0 COMMENT '1不限课时，报名时由课程配置写入'" \
       "student_course_hours|valid_until|DATE NULL COMMENT '有效期截止日；NULL=未手动设置，按报名通过次日+课程有效期月数自动计算'"; do
       IFS='|' read -r t_name c_name c_def <<< "$spec"
       col_count="$(mysql "${APP_CONN[@]}" -N -B -e \

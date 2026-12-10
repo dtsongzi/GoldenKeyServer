@@ -6,8 +6,8 @@ export type CourseType = 'time' | 'lessons';
 export const VALID_MONTHS = [3, 6, 12, 24];
 
 // 课程类型以「课程表当前值」为准。
-// 注意 student_course_hours.unlimited_lessons 只是报名时的快照，课程类型改过后会过期，
-// 因此凡是有 course_unlimited / course_unlimited_lessons 别名时一律优先取课程表值。
+// 台账已不再保存 unlimited_lessons 快照；有 course_unlimited / course_unlimited_lessons 别名时优先取课程表值，
+// row.unlimited_lessons 仅用于兼容老客户端请求体与历史缓存行。
 export function courseTypeOf(row: any): CourseType {
   const unlimited = row?.course_unlimited_lessons ?? row?.course_unlimited ?? row?.unlimited_lessons;
   return Number(unlimited) === 1 ? 'time' : 'lessons';

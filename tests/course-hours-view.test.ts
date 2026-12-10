@@ -3,11 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { courseHoursView } from '../course-hours-view.js';
 
-// 模拟课程 7：课程表已改为限课次 30 节，台账快照仍是旧类型 unlimited=1、total=0
+// 模拟课程 7：课程表已改为限课次 30 节，历史行仍残留旧类型 unlimited=1、total=0
 const staleLedger = {
   total_lessons: 0,
   used_lessons: 1,
-  unlimited_lessons: 1,        // 报名时快照，已过期
+  unlimited_lessons: 1,        // 历史残留快照，DDL 已删列；仍应被课程表值覆盖
   valid_until: '2026-12-19',   // 报名时快照，限课次課程应不按有效期约束
   course_unlimited: 0,          // 课程表当前值：限课次不限课时
   course_total: 30,

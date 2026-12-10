@@ -275,7 +275,7 @@ api.get('/api/courses/:id', async (req, res) => {
   res.json(withCourseType({ ...row, photos: parseCoursePhotos(row.photos) }));
 });
 
-// 会员档案 / 记录 / 消息（去掉 balance 不外泄）
+// 会员档案 / 记录 / 消息
 // P0 修复：这些遗留接口此前完全无鉴权，可按任意 memberId 读写他人隐私数据。
 // 统一规则：登录用户只能访问自己的数据；管理员可代查；教师仅可访问名下课程相关学员（此处不开放）。
 function canAccessMember(req, id) {
@@ -425,7 +425,7 @@ async function bookingQuotaError(memberId, courseId, lessonIds, conn: any = null
   const run = conn ? (sql, params) => conn.query(sql, params) : q;
   const [rows] = await run(
     `SELECT c.total_lessons AS course_total, c.unlimited_lessons AS course_unlimited, c.valid_months,
-            h.total_lessons, h.used_lessons, h.unlimited_lessons, h.valid_until,
+            h.total_lessons, h.used_lessons, h.valid_until,
             (SELECT MAX(e.reviewed_at) FROM enrollments e
               WHERE e.member_id=? AND e.course_id=c.id AND e.status=1) AS approved_at
      FROM courses c
@@ -627,7 +627,7 @@ const MEMBER_LESSON_COUNTS = `
   COALESCE((SELECT SUM(GREATEST(total_hours-used_hours,0)) FROM student_course_hours h WHERE h.member_id=m.id),0) AS upcoming_hours,
   COALESCE((SELECT SUM(total_hours) FROM student_course_hours h WHERE h.member_id=m.id),0) AS hours_total`;
 
-// 管理员：全部学生（不含 balance）
+// 管理员：全部学生
 api.get('/api/admin/members', authenticate, requireRole('admin'), async (req, res) => {
   const rows = await q(
     `SELECT m.id, m.name, m.gender, m.age, m.phone, m.avatar, m.remark, m.source, m.status, m.created_at,
