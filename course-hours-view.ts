@@ -62,7 +62,8 @@ export function courseHoursView(row: any) {
     unlimited_lessons: unlimited ? 1 : 0,
     course_type: unlimited ? 'time' : 'lessons',
     remaining_lessons: remaining,
-    valid_until: row?.valid_until || defaultValidUntil(row?.approved_at, row?.valid_months),
+    // 限课次不限课时不受有效期约束：历史台账可能残留手动设置的有效期，统一置空避免误展示/误校验。
+    valid_until: unlimited ? (row?.valid_until || defaultValidUntil(row?.approved_at, row?.valid_months)) : null,
     total_hours: totalHours,
     used_hours: usedHours,
     remaining_hours: round2(Math.max(totalHours - usedHours, 0)),

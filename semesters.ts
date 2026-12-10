@@ -256,15 +256,19 @@ export function mountSemesters(api, { authenticate, requireRole }) {
     const memberId = Number(req.params.memberId);
     const courseId = Number(req.params.courseId);
     const b = req.body || {};
-    if (b.total_lessons == null && b.used_lessons == null && b.total_hours == null && b.used_hours == null
-        && !Object.prototype.hasOwnProperty.call(b, 'valid_until')) {
+    const wantsValidUntil = Object.prototype.hasOwnProperty.call(b, 'valid_until');
+    const hasOtherFields = b.total_lessons != null || b.used_lessons != null || b.total_hours != null || b.used_hours != null;
+    if (!hasOtherFields && !wantsValidUntil) {
       return res.status(400).json({ error: '请提供总课次数、已上课次数或有效期截止日期' });
     }
-    if (req.user.role === 'teacher') {
-      const [own] = await pool.query('SELECT teacher_id FROM courses WHERE id=?', [courseId]);
-      if (!own.length || String(own[0].teacher_id) !== String(req.user.teacherId)) {
-        return res.status(403).json({ error: '只能修改自己名下课程的课次数' });
-      }
+    const [courseRows] = await pool.query('SELECT teacher_id,unlimited_lessons FROM courses WHERE id=?', [courseId]);
+    if (!courseRows.length) return res.status(404).json({ error: '课程不存在' });
+    const timeCourse = Number(courseRows[0].unlimited_lessons) === 1;
+    if (!timeCourse && wantsValidUntil && !hasOtherFields) {
+      return res.status(400).json({ error: '限课次不限课时的课程不能单独修改有效期' });
+    }
+    if (req.user.role === 'teacher' && String(courseRows[0].teacher_id) !== String(req.user.teacherId)) {
+      return res.status(403).json({ error: '只能修改自己名下课程的课次数' });
     }
     const sets: any[] = [];
     const vals: any[] = [];
@@ -288,8 +292,9 @@ export function mountSemesters(api, { authenticate, requireRole }) {
       if (!Number.isFinite(v) || v < 0) return res.status(400).json({ error: '已上时长须为非负数字' });
       sets.push('used_hours=?'); vals.push(round2(v));
     }
-    // 有效期截止日期：传 null / 空串表示清除手动设置（回到自动兜底或不限）
-    if (Object.prototype.hasOwnProperty.call(b, 'valid_until')) {
+    // 有效期截止日期：仅限课时不限课时的课程支持；传 null / 空串表示清除手动设置（回到自动兜底）。
+    // 限课次课程直接忽略该入参，避免老客户端继续写入历史脏数据。
+    if (timeCourse && wantsValidUntil) {
       if (b.valid_until == null || b.valid_until === '') {
         sets.push('valid_until=NULL');
       } else {

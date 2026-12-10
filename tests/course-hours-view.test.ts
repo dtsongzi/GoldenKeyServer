@@ -8,7 +8,7 @@ const staleLedger = {
   total_lessons: 0,
   used_lessons: 1,
   unlimited_lessons: 1,        // 历史残留快照，DDL 已删列；仍应被课程表值覆盖
-  valid_until: '2026-12-19',   // 报名时快照，限课次課程应不按有效期约束
+  valid_until: '2026-12-19',   // 历史残留值，限课次课程应忽略有效期
   course_unlimited: 0,          // 课程表当前值：限课次不限课时
   course_total: 30,
   valid_months: 0,
@@ -22,8 +22,8 @@ test('限课次课程：以课程表类型与默认课次为准，忽略过期�
   assert.equal(v.total_lessons, 30);
   assert.equal(v.remaining_lessons, 29);
   assert.equal(v.lessons_text, '1 / 29 课次');
-  // 台账 valid_until 仍透传（管理员可能手动设过），但课程类型不受它影响
-  assert.equal(v.valid_until, '2026-12-19');
+  // 限课次课程不展示也不校验有效期，历史残留值必须被视图层置空
+  assert.equal(v.valid_until, null);
 });
 
 test('管理员手动覆盖的台账课次优先于课程默认值', () => {
