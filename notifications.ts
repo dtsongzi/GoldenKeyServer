@@ -338,19 +338,39 @@ export async function notifyCheckin(memberIds, lessonId, ctx) {
   }
 }
 
+// time* 占位只接受微信认可的时间格式：YYYY-MM-DD HH:mm 或 YYYY-MM-DD HH:mm:ss。
+// 管理后台手工推送容易填成任意文字，微信会回 47003；提前拦截并给出明确原因。
+export function isWechatTime(value: any): boolean {
+  const s = String(value || '').trim();
+  return /^\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}(:\d{2})?$/.test(s);
+}
+
 // 发送订阅消息：无模板/无 openid/无额度时静默跳过，绝不阻断业务事务。
-export async function sendSubscribe(memberId, lessonId, key, ctx) {
+// options.collectReason=true 时返回 { ok, reason }，供管理后台推送收集微信真实失败原因；
+// 定时任务/打卡等调用方不传该参数，保持原有的 boolean 返回，行为不变。
+export async function sendSubscribe(memberId, lessonId, key, ctx, options?: { collectReason?: boolean }): Promise<any> {
+  const fail = (reason: string) => options?.collectReason ? { ok: false, reason } : false;
+  const done = () => options?.collectReason ? { ok: true } : true;
   try {
     const templateId = templateIds()[key];
     // lessonId=0 表示管理后台主动推送，只消费通用额度；课次提醒仍传具体 lessonId。
-    if (!templateId || !memberId || lessonId === undefined || lessonId === null) return false;
-    if (!(await hasQuota(memberId, lessonId, key))) return false;
+    if (!templateId) return fail('微信模板未配置');
+    if (!memberId || lessonId === undefined || lessonId === null) return fail('发送参数不完整');
+    if (!(await hasQuota(memberId, lessonId, key))) return fail('未订阅或无可用额度');
     const [members] = await pool.query('SELECT openid FROM members WHERE id=? AND status=1', [memberId]);
-    if (!members.length || !members[0].openid) return false;
+    if (!members.length || !members[0].openid) return fail('学员未绑定微信');
     const token = await getAccessToken();
-    if (!token) return false;
+    if (!token) return fail('微信 access_token 获取失败');
     const data = messageData(key, ctx);
-    if (!Object.keys(data).length) return false;
+    if (!Object.keys(data).length) return fail('模板字段为空');
+    // 提前校验时间格式，避免把 47003 这种不友好错误抛给运营人员。
+    const map = fieldMapping()[key] || {};
+    for (const [field, value] of Object.entries({ time: ctx.time, duration: ctx.duration })) {
+      const code = map[field];
+      if (code && /^time\d+$/.test(code) && value && !isWechatTime(value)) {
+        return fail(`${FIELD_META[field]?.label || field}格式应为 YYYY-MM-DD HH:mm`);
+      }
+    }
     const result = await httpPost(
       `https://api.weixin.qq.com/cgi-bin/message/subscribe/send?access_token=${encodeURIComponent(token)}`,
       {
@@ -365,14 +385,14 @@ export async function sendSubscribe(memberId, lessonId, key, ctx) {
     if (!(result && result.errcode === 0)) {
       // 微信侧失败必须留痕：模板字段缺失通常是 47003，模板 ID 不匹配是 40037。
       console.error('[subscribe] send failed', { key, memberId, lessonId, templateId, result });
-      return false;
+      return fail(`微信拒绝(${result?.errcode})：${result?.errmsg || '参数错误'}`);
     }
     // 发送成功才扣额度，避免模板字段不匹配等失败白白浪费学生授权
     await consumeQuota(memberId, lessonId, key);
-    return true;
+    return done();
   } catch (e) {
     console.error('[subscribe] send exception', { key, memberId, lessonId, error: e && e.message });
-    return false;
+    return fail('发送异常，请查看服务端日志');
   }
 }
 

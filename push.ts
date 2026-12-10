@@ -128,21 +128,28 @@ export function mountPush(api, { q, authenticate, requireRole, recordAudit }) {
 
     const configured = configuredTemplates().some((t) => t.key === templateKey);
     let wxSent = 0, wxFailed = 0;
+    const wxReasons: string[] = [];
     for (const memberId of targets) {
       await writeMessage(null, memberId, 'admin_push', title, content, null);
       if (configured) {
         // 用户填什么就发什么；messageData 按 WX_TMPL_FIELDS 映射到对应占位键。
-        const ok = await sendSubscribe(memberId, 0, templateKey, { ...values, page });
-        if (ok) wxSent++; else wxFailed++;
+        // collectReason 让微信/额度/格式的真实失败原因回传，便于运营定位（典型：time 字段格式错误 → 47003）。
+        const r: any = await sendSubscribe(memberId, 0, templateKey, { ...values, page }, { collectReason: true });
+        if (r && r.ok) wxSent++;
+        else {
+          wxFailed++;
+          const reason = (r && r.reason) || '未知原因';
+          if (wxReasons.indexOf(reason) < 0) wxReasons.push(reason);
+        }
       }
     }
     recordAudit(req, 'push_send', '', {
-      templateKey, title, fields: values, total: targets.length, wxSent, wxFailed,
+      templateKey, title, fields: values, total: targets.length, wxSent, wxFailed, wxReasons,
       skipped: memberIds.length - targets.length, configured,
     });
     res.json({
       ok: true, total: targets.length, skipped: memberIds.length - targets.length,
-      wxSent, wxFailed, wxConfigured: configured,
+      wxSent, wxFailed, wxReasons, wxConfigured: configured,
     });
   });
 }
