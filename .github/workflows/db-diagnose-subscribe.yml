@@ -14,11 +14,11 @@ jobs:
       - uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.ECS_SSH_KEY }}
-      - name: Read-only query on ECS
+      - name: Read-only query on ECS (emitted as annotations)
         run: |
           ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
             -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
-            root@120.26.178.202 'bash -s' <<'REMOTE'
+            root@120.26.178.202 'bash -s' <<'REMOTE' | sed -E 's/^/::notice title=DIAG::/'
           set -euo pipefail
           ENV_FILE=/opt/GoldenKeyServer/.env
           val() { grep "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
@@ -37,4 +37,6 @@ jobs:
           mysql_run -e "SELECT m.id, m.name, q.template_key, q.lesson_id, SUM(q.quota) AS quota FROM members m LEFT JOIN subscribe_quota q ON q.member_id=m.id AND q.quota>0 WHERE m.openid IS NOT NULL AND m.openid<>'' GROUP BY m.id, q.template_key, q.lesson_id ORDER BY m.id, q.template_key;" || true
           echo "=== recent push_send audits ==="
           mysql_run -e "SELECT created_at, details FROM admin_audit_logs WHERE action='push_send' ORDER BY created_at DESC LIMIT 5;" || true
+          echo "=== pm2 subscribe errors ==="
+          pm2 logs goldenkey-server --lines 300 --nostream 2>/dev/null | grep -iE '\[subscribe\]|send failed|send exception' | tail -20 || true
           REMOTE
