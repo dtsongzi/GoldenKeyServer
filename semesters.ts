@@ -158,9 +158,12 @@ export async function rollbackLessonHoursBatch(lessonIds, conn) {
 // 教师未手动设置截止日期时，按报名审核通过日 +1 天 + 课程有效期月数实时兜底，保证各页面口径一致。
 async function hoursView(rows) {
   return rows.map((r) => {
-    const total = Number(r.total_lessons || 0);
     const used = Number(r.used_lessons || 0);
-    const unlimited = Number(r.unlimited_lessons || r.course_unlimited || 0) === 1;
+    // 台账里的 unlimited_lessons / total_lessons 是报名时快照，课程类型或默认课次改过后会过期；
+    // 一律以课程表当前值为准，台账总课次为 0 时视为未初始化，用课程默认课次兜底。
+    const unlimited = Number(r.course_unlimited ?? r.unlimited_lessons ?? 0) === 1;
+    const ledgerTotal = Number(r.total_lessons || 0);
+    const total = unlimited ? 0 : (ledgerTotal > 0 ? ledgerTotal : Number(r.course_total || 0));
     const remaining = unlimited ? -1 : Math.max(total - used, 0);
     return {
       ...r,
@@ -273,7 +276,7 @@ export function mountSemesters(api, { authenticate, requireRole }) {
     const [rows] = await pool.query(
       `SELECT h.*, m.name AS member_name, m.phone AS member_phone,
               c.title AS course_title, c.hours AS course_hours,
-              c.unlimited_lessons AS course_unlimited, c.valid_months,
+              c.unlimited_lessons AS course_unlimited, c.valid_months, c.total_lessons AS course_total,
               (SELECT MAX(e.reviewed_at) FROM enrollments e
                 WHERE e.member_id=h.member_id AND e.course_id=h.course_id AND e.status=1) AS approved_at,
               t.name AS teacher_name
@@ -357,7 +360,7 @@ export function mountSemesters(api, { authenticate, requireRole }) {
   api.get('/api/app/my/course-hours', authenticate, requireRole('student'), async (req, res) => {
     const [rows] = await pool.query(
       `SELECT h.*, c.title AS course_title, c.category,
-              c.unlimited_lessons AS course_unlimited, c.valid_months,
+              c.unlimited_lessons AS course_unlimited, c.valid_months, c.total_lessons AS course_total,
               (SELECT MAX(e.reviewed_at) FROM enrollments e
                 WHERE e.member_id=h.member_id AND e.course_id=h.course_id AND e.status=1) AS approved_at,
               t.name AS teacher_name

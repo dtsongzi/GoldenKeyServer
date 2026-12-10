@@ -435,13 +435,16 @@ async function bookingQuotaError(memberId, courseId, lessonIds, conn: any = null
   if (!rows.length) return '课程不存在';
   const s = rows[0];
   // 限课时不限课次：只看有效期；限课次不限课时：只看课次，不再检查有效期。
-  const unlimited = Number(s.unlimited_lessons || s.course_unlimited || 0) === 1;
+  // 台账 unlimited_lessons 是报名快照，课程类型可能改过，优先用课程表当前值。
+  const unlimited = Number(s.course_unlimited ?? s.unlimited_lessons ?? 0) === 1;
   if (unlimited) {
     const validUntil = s.valid_until || defaultValidUntil(s.approved_at, s.valid_months);
     if (validUntil && String(validUntil) < todayStr()) return '课程有效期已结束，不能继续预约';
     return null;
   }
-  const total = Number(s.total_lessons ?? s.course_total ?? 0);
+  // 台账 total_lessons 为 0 表示报名时按旧类型写入、未初始化，需用课程当前默认课次兜底
+  const ledgerTotal = Number(s.total_lessons || 0);
+  const total = ledgerTotal > 0 ? ledgerTotal : Number(s.course_total || 0);
   const used = Number(s.used_lessons || 0);
   const ids = [...new Set((lessonIds || []).map(Number).filter(Boolean))];
   const [active] = await run(
@@ -579,12 +582,13 @@ async function courseDetail(courseId, user) {
   // 在读学员以「报名通过」为准，对外口径统一为课次数；hours 仅保留给教师总体时长统计。
   const students = await q(
     `SELECT m.id, m.name, m.phone, e.id AS enrollment_id,
-            COALESCE(sh.total_lessons, c.total_lessons, 0) AS total_lessons,
+            CASE WHEN COALESCE(sh.total_lessons,0)>0 THEN sh.total_lessons ELSE c.total_lessons END AS total_lessons,
             COALESCE(sh.used_lessons, 0) AS used_lessons,
-            COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0) AS unlimited_lessons,
             sh.valid_until, e.reviewed_at AS approved_at, c.valid_months,
-            CASE WHEN COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0)=1 THEN -1
-                 ELSE GREATEST(COALESCE(sh.total_lessons, c.total_lessons, 0)-COALESCE(sh.used_lessons, 0), 0) END AS remaining_lessons,
+            c.unlimited_lessons AS course_unlimited,
+            COALESCE(c.unlimited_lessons,0) AS unlimited_lessons,
+            CASE WHEN COALESCE(c.unlimited_lessons,0)=1 THEN -1
+                 ELSE GREATEST(CASE WHEN COALESCE(sh.total_lessons,0)>0 THEN sh.total_lessons ELSE c.total_lessons END-COALESCE(sh.used_lessons, 0), 0) END AS remaining_lessons,
             COALESCE(sh.total_hours, c.hours, 0) AS total_hours,
             COALESCE(sh.used_hours, 0) AS used_hours,
             (SELECT COUNT(*) FROM lesson_students ls JOIN lessons l ON l.id=ls.lesson_id
@@ -2520,10 +2524,11 @@ api.get('/api/app/courses', authenticate, requireRole('student'), async (req, re
     `SELECT c.*, t.name AS teacher_name,
             COALESCE(os.open_slots,0) AS open_slots,
             e.status AS enroll_status, e.id AS enrollment_id, e.review_note,
-            sh.total_lessons, sh.used_lessons, sh.unlimited_lessons, sh.valid_until,
+            sh.total_lessons, sh.used_lessons, sh.valid_until,
             c.valid_months, e.reviewed_at AS approved_at,
-            CASE WHEN COALESCE(sh.unlimited_lessons,c.unlimited_lessons,0)=1 THEN -1
-                 ELSE GREATEST(COALESCE(sh.total_lessons,c.total_lessons,0)-COALESCE(sh.used_lessons,0),0) END AS remaining_lessons,
+            c.unlimited_lessons AS course_unlimited,
+            CASE WHEN COALESCE(c.unlimited_lessons,0)=1 THEN -1
+                 ELSE GREATEST(CASE WHEN COALESCE(sh.total_lessons,0)>0 THEN sh.total_lessons ELSE c.total_lessons END-COALESCE(sh.used_lessons,0),0) END AS remaining_lessons,
             sh.total_hours, sh.used_hours,
             ROUND(GREATEST(COALESCE(sh.total_hours,0)-COALESCE(sh.used_hours,0),0),2) AS remaining_hours
      FROM courses c LEFT JOIN teachers t ON t.id=c.teacher_id

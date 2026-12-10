@@ -27,3 +27,11 @@ test('行数据识别课程类型', () => {
   assert.equal(courseTypeOf({ unlimited_lessons: 0, valid_months: 12 }), 'lessons');
   assert.equal(courseTypeOf({ course_unlimited: 1 }), 'time');
 });
+
+test('台账旧快照与课程表当前类型冲突时，以课程表为准', () => {
+  // 课程已改成限课次，但台账还留着报名时的 unlimited_lessons=1
+  assert.equal(courseTypeOf({ unlimited_lessons: 1, course_unlimited: 0 }), 'lessons');
+  // 课程已改成限课时，但台账还留着 0
+  assert.equal(courseTypeOf({ unlimited_lessons: 0, course_unlimited: 1 }), 'time');
+  assert.equal(courseTypeOf({ unlimited_lessons: 1, course_unlimited_lessons: 0 }), 'lessons');
+});

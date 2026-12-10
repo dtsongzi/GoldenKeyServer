@@ -140,7 +140,8 @@ async function notifyLessonCheckin(lessonId, memberIds) {
          WHERE sh.member_id=? AND sh.course_id=?`, [memberId, l.course_id, memberId, l.course_id]
       );
       const row = h[0] || {};
-      const unlimited = Number(row.unlimited_lessons || 0) === 1 || Number(l.course_unlimited_lessons || 0) === 1;
+      // 以课程表当前类型为准；台账 unlimited_lessons 是报名时快照，课程改类型后会过期。
+      const unlimited = Number(l.course_unlimited_lessons || 0) === 1;
       const usedText = String(Math.max(Number(row.used_lessons || 0), 0));
       const remainingText = unlimited
         ? '不限'
