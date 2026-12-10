@@ -1,0 +1,97 @@
+name: GoldenKey DB Migration - drop dead columns
+
+# 一次性迁移：删除 members.balance 与 student_course_hours.unlimited_lessons 两个死字段。
+# 触发：本 workflow 文件推送到 master（仅此一次；后续改本文件会再次触发，故内置幂等守卫）。
+# 前置：生产备份 goldenkey_20261210_102907.sql.gz 必须存在且 gzip 校验通过，否则拒绝执行。
+# 代码侧清理已随 8b70d49 上线；本 workflow 只负责数据库列删除与验证。
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/db-migrate-drop-dead-columns.yml'
+
+concurrency:
+  group: goldenkey-db-migrate
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Preflight secrets
+        env:
+          SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          R_HOST: ${{ secrets.ECS_HOST }}
+          R_USER: ${{ secrets.ECS_USER }}
+        run: |
+          set -e
+          missing=""
+          [ -n "$SSH_KEY" ] || missing="$missing ECS_SSH_KEY"
+          [ -n "$R_HOST" ] || missing="$missing ECS_HOST"
+          [ -n "$R_USER" ] || missing="$missing ECS_USER"
+          [ -z "$missing" ] || { echo "::error::缺少 secrets:$missing"; exit 1; }
+          echo "迁移前置检查通过"
+
+      - name: Apply DDL on ECS
+        env:
+          SSH_KEY: ${{ secrets.ECS_SSH_KEY }}
+          R_HOST: ${{ secrets.ECS_HOST }}
+          R_USER: ${{ secrets.ECS_USER }}
+          R_PORT: ${{ secrets.ECS_PORT }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$SSH_KEY" > /tmp/migrate_key
+          chmod 600 /tmp/migrate_key
+          timeout 300s ssh \
+            -i /tmp/migrate_key \
+            -o StrictHostKeyChecking=no -o ConnectTimeout=15 \
+            -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
+            -p "${R_PORT:-22}" "${R_USER}@${R_HOST}" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          export PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
+          command -v mysql >/dev/null 2>&1 || { echo "::error::服务器缺少 mysql 客户端"; exit 1; }
+
+          ENV_FILE=/opt/GoldenKeyServer/.env
+          [ -r "$ENV_FILE" ] || { echo "::error::读不到 $ENV_FILE"; exit 1; }
+          val() { grep "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2-; }
+          DB_HOST="$(val MYSQL_HOST)"; DB_PORT="$(val MYSQL_PORT)"
+          DB_USER="$(val MYSQL_USER)"; DB_PASS="$(val MYSQL_PASSWORD)"; DB_NAME="$(val MYSQL_DATABASE)"
+          [ -n "$DB_PASS" ] || { echo "::error::数据库口令为空，拒绝执行"; exit 1; }
+
+          BACKUP=/var/backups/goldenkey/goldenkey_20261210_102907.sql.gz
+          [ -s "$BACKUP" ] || { echo "::error::找不到删列前备份 $BACKUP，拒绝执行 DDL"; exit 1; }
+          gzip -t "$BACKUP" || { echo "::error::备份完整性校验失败，拒绝执行 DDL"; exit 1; }
+          echo "备份已确认：$(du -h "$BACKUP" | cut -f1) $BACKUP"
+
+          # --no-defaults 必须是第一个选项，避免 my.cnf 覆盖口令
+          mysql_run() {
+            MYSQL_PWD="$DB_PASS" mysql --no-defaults --protocol=TCP \
+              -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" \
+              -u "$DB_USER" "$DB_NAME" "$@"
+          }
+
+          TARGET="((TABLE_NAME='members' AND COLUMN_NAME='balance') OR (TABLE_NAME='student_course_hours' AND COLUMN_NAME='unlimited_lessons'))"
+          CNT="$(mysql_run -N -e "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND $TARGET")"
+          echo "执行前待删除列数：$CNT"
+          if [ "$CNT" -eq 0 ]; then
+            echo "::notice::两个字段已不存在，幂等跳过"
+            exit 0
+          fi
+          if [ "$CNT" -ne 2 ]; then
+            echo "::warning::预期 2 列、实际 $CNT 列，按实际情况继续删除"
+          fi
+
+          echo "=== 执行 DDL ==="
+          mysql_run -e "ALTER TABLE members DROP COLUMN balance;"
+          mysql_run -e "ALTER TABLE student_course_hours DROP COLUMN unlimited_lessons;"
+
+          echo "=== 执行后验证（预期 0 行）==="
+          LEFT="$(mysql_run -N -e "SELECT CONCAT(TABLE_NAME,'.',COLUMN_NAME) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND $TARGET")"
+          if [ -n "$LEFT" ]; then
+            echo "::error::仍有残留列：$LEFT"
+            exit 1
+          fi
+          echo "::notice::DDL 完成，members.balance 与 student_course_hours.unlimited_lessons 已删除"
+          mysql_run -e "SHOW COLUMNS FROM student_course_hours;"
+          REMOTE
