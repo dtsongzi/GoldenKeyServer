@@ -13,6 +13,16 @@ const FALLBACK_TEMPLATE_ID = {
   remind_time_one: SCHEDULE_TEMPLATE_ID,
   remind_time_two: SCHEDULE_TEMPLATE_ID,
 };
+// 已废弃的订阅模板：旧「学习结束提醒」（考勤通知）模板。三类提醒已统一到日程提醒，
+// 生产库/环境变量若仍残留该 ID，授权弹窗会多出一个模板标题，且用户拒绝后仍可能有一个 accept。
+// 统一在读取入口归一到日程模板，保证下发列表、额度记账、消息发送只用当前模板。
+const DEPRECATED_TEMPLATE_IDS = new Set([
+  'G1zqbS90A2EXxOjEuxV89j_N5QjijASCsDypAodFXrw',
+]);
+export function normalizeTemplateId(id: any): string {
+  const s = String(id || '').trim();
+  return DEPRECATED_TEMPLATE_IDS.has(s) ? SCHEDULE_TEMPLATE_ID : s;
+}
 // 环境变量名已与内部 key 对齐为 WX_TMPL_REMIND_TIME_ONE/TWO；
 // 同时保留历史 WX_TMPL_REMIND_6H/2H 兜底，避免旧环境尚未同步 Secrets 时失效。
 const ENV_TEMPLATE_ID = {
@@ -56,10 +66,12 @@ export async function saveTemplateConfig(config, adminId = null) {
 function templateIds() {
   const result = {};
   for (const key of TEMPLATE_KEYS) {
-    result[key] = dbTemplateConfig[key]?.templateId
+    result[key] = normalizeTemplateId(
+      dbTemplateConfig[key]?.templateId
       || process.env[ENV_TEMPLATE_ID[key]]
       || process.env[LEGACY_ENV_TEMPLATE_ID[key]]
-      || '';
+      || ''
+    );
   }
   return result;
 }
