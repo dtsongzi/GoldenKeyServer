@@ -29,14 +29,12 @@ jobs:
               -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" \
               -u "$DB_USER" "$DB_NAME" "$@"
           }
-          echo "=== WX_MINIPROGRAM_STATE ==="
-          echo "WX_MINIPROGRAM_STATE=$(val WX_MINIPROGRAM_STATE)"
-          echo "=== counts ==="
-          mysql_run -e "SELECT (SELECT COUNT(*) FROM notification_templates) AS tmpl_rows, (SELECT COUNT(*) FROM subscribe_quota) AS quota_rows, (SELECT COUNT(*) FROM subscribe_quota WHERE quota>0) AS quota_positive, (SELECT COUNT(*) FROM members WHERE openid IS NOT NULL AND openid<>'') AS openid_members, (SELECT COUNT(*) FROM members) AS members;" || true
-          echo "=== notification_templates ==="
-          mysql_run -e "SELECT template_key, template_id, field_map FROM notification_templates ORDER BY template_key;" || true
-          echo "=== subscribe quotas (all rows) ==="
-          mysql_run -e "SELECT member_id, lesson_id, template_key, quota FROM subscribe_quota ORDER BY member_id, template_key;" || true
+          echo "=== COMPACT DIAG ==="
+          STATE="$(val WX_MINIPROGRAM_STATE)"; echo "state=[${STATE:-EMPTY->formal}]"
+          FIELDS="$(val WX_TMPL_FIELDS)"; echo "fields=${FIELDS:-EMPTY}"
+          mysql_run -N -e "SELECT CONCAT('quota:',GROUP_CONCAT(CONCAT(m.id,'/',q.template_key,'/',q.lesson_id,'=',q.quota) SEPARATOR ' ')) FROM subscribe_quota q JOIN members m ON m.id=q.member_id WHERE m.openid IS NOT NULL AND m.openid<>'' AND q.quota>0;" || true
+          echo "--- pm2 errors ---"
+          pm2 logs goldenkey-server --lines 500 --nostream 2>/dev/null | grep -iE '\[subscribe\] (fail|send failed|send exception)|errCode|invalid|template' | tail -15 | tr '\n' ' ' || true
           echo "=== recent push_send audits ==="
           mysql_run -e "SELECT created_at, details FROM admin_audit_logs WHERE action='push_send' ORDER BY created_at DESC LIMIT 5;" || true
           echo "=== pm2 subscribe errors ==="
