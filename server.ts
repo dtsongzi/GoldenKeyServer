@@ -1769,13 +1769,23 @@ api.get('/api/app/subscribe/templates', authenticate, requireRole('student'), (r
 // 只授权其中一类（如仅考勤、未课前提醒）会导致另一类消息无额度发不出去，此时返回 false 继续引导补齐。
 // 报名/预约页进入时预取缓存，点击时在手势内同步判断是否要引导订阅。
 api.get('/api/app/subscribe/status', authenticate, requireRole('student'), async (req, res) => {
+  // 按 template_key 汇总真实可用额度（通用额度 lesson_id=0 与课次专属额度都算）。
+  // 原来的 GROUP BY 只取键、不 SUM，导致「有一条额度记录」就被当成订阅齐全，
+  // 额度实际已用完时仍返回 subscribed=true，前端据此显示成功 —— 必须改为统计条数。
   const [rows] = await pool.query(
-    'SELECT template_key FROM subscribe_quota WHERE member_id=? AND quota>0 GROUP BY template_key',
+    'SELECT template_key, SUM(quota) AS quota FROM subscribe_quota WHERE member_id=? AND quota>0 GROUP BY template_key',
     [req.user.memberId]
   );
-  const have = new Set((rows || []).map((r) => r.template_key));
-  const missing = REQUIRED_TEMPLATE_KEYS.filter((k) => !have.has(k));
-  res.json({ subscribed: missing.length === 0, missing });
+  const quotaByKey = {};
+  for (const r of rows || []) quotaByKey[r.template_key] = Number(r.quota) || 0;
+  const missing = REQUIRED_TEMPLATE_KEYS.filter((k) => !(quotaByKey[k] > 0));
+  // 每节课会各发一条 checkin / remind_time_one / remind_time_two，
+  // 可取的最小轮数受额度最少的一类限制，作为「还能覆盖多少节课」的口径返回前端展示。
+  const perLesson = REQUIRED_TEMPLATE_KEYS.length
+    ? Math.min(...REQUIRED_TEMPLATE_KEYS.map((k) => quotaByKey[k] || 0))
+    : 0;
+  const totalQuota = Object.keys(quotaByKey).reduce((a, k) => a + (quotaByKey[k] || 0), 0);
+  res.json({ subscribed: missing.length === 0, missing, quotaByKey, perLesson, totalQuota });
 });
 api.post('/api/app/subscribe/grant', authenticate, requireRole('student'), async (req, res) => {
   const lessonIds = Array.isArray(req.body?.lessonIds) ? req.body.lessonIds : [];
