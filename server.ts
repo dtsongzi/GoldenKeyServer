@@ -1793,6 +1793,14 @@ api.post('/api/app/subscribe/grant', authenticate, requireRole('student'), async
   const r = await grantQuota(req.user.memberId, lessonIds, templateIds);
   res.json({ ok: true, ...r });
 });
+// 取消订阅：清空该学员全部订阅额度（通用 + 课次专属），使后续提醒不再发送。
+// 微信没有程序化取消授权的 API，服务端额度清零即等于停止推送；微信侧「总是保持」
+// 的授权由前端引导用户到「服务通知」里关闭。notification_log 去重记录保留，
+// 避免重新订阅后对同一节课重复补发。
+api.post('/api/app/subscribe/cancel', authenticate, requireRole('student'), async (req, res) => {
+  const [r] = await pool.query('DELETE FROM subscribe_quota WHERE member_id=?', [req.user.memberId]);
+  res.json({ ok: true, removed: Number(r && r.affectedRows || 0) });
+});
 
 // ---------- 教师：概览 / 已上架课程 / 可约时段 / 学生预约 ----------
 // 与网页端教师概览共用 teacherOverviewStats，避免两端数字口径不一致。
