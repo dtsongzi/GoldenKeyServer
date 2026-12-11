@@ -449,11 +449,22 @@ async function sendReminder(row, key) {
   });
 }
 
+// 按触发日 + dayOffset 得到目标上课日期。导出以便测试钉死「22:00 只覆盖次日、07:00 只覆盖当天」。
+export function reminderTargetDate(batch: { dayOffset: number }, triggerDate: Date): string {
+  const target = new Date(triggerDate.getFullYear(), triggerDate.getMonth(), triggerDate.getDate() + batch.dayOffset);
+  return datePart(target);
+}
+
+// 未开课的课次才提醒：start_time <= 触发时刻的（含 07:00 批次当天早课）跳过，不补发已开课的提醒。
+export function isUpcomingLesson(row: any, triggerMs: number): boolean {
+  const startMs = localStartMillis(row);
+  return startMs != null && startMs > triggerMs;
+}
+
 // 到点执行一个批次：按触发日 + dayOffset 得到目标上课日期，只查该日的课次。
 // slot_date 条件命中 lessons.idx_date，不做全表扫描；已开课（含 07:00 当批次的早课）跳过不补发。
 async function fireBatch(batch, triggerDate) {
-  const target = new Date(triggerDate.getFullYear(), triggerDate.getMonth(), triggerDate.getDate() + batch.dayOffset);
-  const targetDate = datePart(target);
+  const targetDate = reminderTargetDate(batch, triggerDate);
   const triggerMs = triggerDate.getTime();
   const [rows] = await pool.query(
     `SELECT l.id AS lesson_id, l.slot_date, l.start_time,
@@ -468,8 +479,7 @@ async function fireBatch(batch, triggerDate) {
     [targetDate]
   );
   for (const r of rows) {
-    const startMs = localStartMillis(r);
-    if (startMs == null || startMs <= triggerMs) continue;
+    if (!isUpcomingLesson(r, triggerMs)) continue;
     try { await sendReminder(r, batch.key); } catch { /* 单次失败不影响其它提醒 */ }
   }
 }
